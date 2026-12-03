@@ -1,0 +1,2 @@
+# 本机沙箱禁止在 ~/.cache/uv 内做 rename（errno 1），因此把 uv 缓存目录落到工程内。
+cache-dir = ".uv/cache"

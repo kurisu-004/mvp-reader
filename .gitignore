@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.tmp
+
+# 虚拟环境
+.venv/
+.venv-*/
+venv/
+
+# uv（uv.toml 把缓存落到工程内的 .uv/cache）
+.uv/
+
+# 测试与检查缓存
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# 本地临时文件
+.scratch/
+*.log
+
+# 构建产物
+build/
+dist/
+*.egg-info/
+
+# 系统 / 编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp

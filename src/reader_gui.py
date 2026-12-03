@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""UHF 读写器 EPC 读取工具（PyQt6）。
+
+功能：
+    · USB-HID / TCP 两种链路连接读写器
+    · 「开始读取 / 停止读取」控制连续盘点
+    · 主机侧按 EPC 去重：同一张卡只占一行，重复读到累加次数并刷新 RSSI
+    · 标签表格、读取统计、运行日志
+
+启动：
+    uv run python src/reader_gui.py
+    uv run python src/reader_gui.py --trace          # 终端打印收发报文 hex
+    uv run python src/reader_gui.py --tcp 192.168.1.168:8160
+
+协议与设备说明见 README.md / python-api/。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from reader_backend import ReaderBackend, TagRecord, describe_interface
+
+COLUMNS = ("序号", "EPC", "读取次数", "天线", "RSSI", "TID", "首次读取", "最近读取")
+
+STYLE = """
+QMainWindow, QWidget#central { background: #f5f6f8; }
+QGroupBox {
+    font-weight: 600; color: #374151;
+    border: 1px solid #dcdfe6; border-radius: 8px;
+    margin-top: 10px; padding: 10px 10px 8px 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin; subcontrol-position: top left;
+    left: 12px; padding: 0 4px; background: #f5f6f8;
+}
+QPushButton {
+    padding: 6px 16px; border-radius: 6px;
+    border: 1px solid #d0d7de; background: #ffffff; color: #24292f;
+}
+QPushButton:hover { background: #f3f4f6; }
+QPushButton:pressed { background: #e5e7eb; }
+QPushButton:disabled { color: #9ca3af; background: #f3f4f6; border-color: #e5e7eb; }
+QPushButton#startButton {
+    background: #16a34a; border-color: #15803d; color: #ffffff; font-weight: 600;
+}
+QPushButton#startButton:hover { background: #15803d; }
+QPushButton#startButton:disabled { background: #e5e7eb; border-color: #e5e7eb; color: #9ca3af; }
+QPushButton#stopButton {
+    background: #dc2626; border-color: #b91c1c; color: #ffffff; font-weight: 600;
+}
+QPushButton#stopButton:hover { background: #b91c1c; }
+QPushButton#stopButton:disabled { background: #e5e7eb; border-color: #e5e7eb; color: #9ca3af; }
+QComboBox, QLineEdit, QSpinBox {
+    padding: 5px 8px; border: 1px solid #d0d7de; border-radius: 5px; background: #ffffff;
+}
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled { background: #f3f4f6; color: #9ca3af; }
+QTableWidget {
+    background: #ffffff; border: 1px solid #dcdfe6; border-radius: 6px;
+    gridline-color: #eef0f3; selection-background-color: #dbeafe; selection-color: #111827;
+}
+QTableWidget::item { padding: 4px 6px; }
+QHeaderView::section {
+    background: #f3f4f6; border: none; border-bottom: 1px solid #dcdfe6;
+    padding: 6px; font-weight: 600; color: #374151;
+}
+QPlainTextEdit {
+    background: #111827; color: #d1d5db; border: 1px solid #111827;
+    border-radius: 6px; font-family: Menlo, Consolas, monospace; font-size: 12px;
+}
+QStatusBar { background: #f5f6f8; color: #4b5563; }
+"""
+
+
+# --------------------------------------------------------------------------- #
+# 后台任务：连接 / 盘点等会阻塞的 SDK 调用放到线程池，避免卡住界面
+# --------------------------------------------------------------------------- #
+class _TaskSignals(QObject):
+    ok = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    finished = pyqtSignal()
+
+
+class _Task(QRunnable):
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self.fn = fn
+        self.signals = _TaskSignals()
+
+    def run(self) -> None:  # noqa: D401 - QRunnable 接口
+        try:
+            result = self.fn()
+        except Exception as ex:  # 统一转成界面可展示的错误文本
+            self.signals.failed.emit(str(ex) or type(ex).__name__)
+        else:
+            self.signals.ok.emit(result)
+        finally:
+            self.signals.finished.emit()
+
+
+class Bridge(QObject):
+    """把 SDK 接收线程里的回调安全地转成 Qt 信号。"""
+
+    tag = pyqtSignal(object, bool)
+    inventory_over = pyqtSignal()
+    link_lost = pyqtSignal()
+    status = pyqtSignal(str)
+
+
+# --------------------------------------------------------------------------- #
+# 主窗口
+# --------------------------------------------------------------------------- #
+class MainWindow(QMainWindow):
+    def __init__(self, trace: bool = False) -> None:
+        super().__init__()
+        self.backend = ReaderBackend()
+        self.backend.trace = trace
+
+        self._devices: list[dict] = []
+        self._row_by_epc: dict[str, int] = {}
+        self._reading = False
+        self._started_at = 0.0
+        self._busy = 0
+        self._tasks: set[_Task] = set()
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(4)
+
+        self._bridge = Bridge(self)
+        self._bridge.tag.connect(self._on_tag)
+        self._bridge.link_lost.connect(self._on_link_lost)
+        self._bridge.inventory_over.connect(self._on_inventory_over)
+        self._bridge.status.connect(lambda msg: self._log(msg))
+
+        self.backend.on_tag = lambda record, is_new: self._bridge.tag.emit(record, is_new)
+        self.backend.on_inventory_over = lambda _over: self._bridge.inventory_over.emit()
+        self.backend.on_status = lambda msg: self._bridge.status.emit(msg)
+        self.backend.on_link_lost = lambda: self._bridge.link_lost.emit()
+
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._update_elapsed)
+
+        self._single_timer = QTimer(self)
+        self._single_timer.setInterval(1000)
+        self._single_timer.timeout.connect(self._reissue_single)
+        self._reissuing = False
+
+        self._build_ui()
+        self._sync_ui()
+        self._update_stats()
+        self.statusBar().showMessage("就绪")
+
+        self.trace_check.setChecked(trace)
+        QTimer.singleShot(0, self._refresh_devices)
+
+    # ------------------------------------------------------------------ #
+    # 界面搭建
+    # ------------------------------------------------------------------ #
+    def _build_ui(self) -> None:
+        self.setWindowTitle("UHF 读写器 · EPC 读取工具")
+        self.resize(1080, 780)
+        self.setMinimumSize(880, 620)
+
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 8, 14, 10)
+        root.setSpacing(8)
+
+        root.addWidget(self._build_connection_group())
+        root.addWidget(self._build_control_group())
+        root.addWidget(self._build_table_group(), 1)
+        root.addWidget(self._build_log_group())
+
+        self.setStyleSheet(STYLE)
+
+    def _build_connection_group(self) -> QGroupBox:
+        box = QGroupBox("连接")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+
+        self.link_combo = QComboBox()
+        self.link_combo.addItem("USB-HID", "hid")
+        self.link_combo.addItem("TCP", "tcp")
+        self.link_combo.currentIndexChanged.connect(self._on_link_changed)
+
+        self.link_stack = QStackedWidget()
+        self.link_stack.addWidget(self._build_hid_page())
+        self.link_stack.addWidget(self._build_tcp_page())
+        self.link_stack.setMinimumWidth(380)
+
+        self.connect_btn = QPushButton("连接")
+        self.connect_btn.clicked.connect(self._connect)
+        self.disconnect_btn = QPushButton("断开")
+        self.disconnect_btn.clicked.connect(self._disconnect)
+
+        self.conn_status = QLabel("● 未连接")
+        self.conn_status.setStyleSheet("color:#6b7280; font-weight:600;")
+        self.reader_serial = QLabel("")
+        self.reader_serial.setStyleSheet("color:#6b7280;")
+
+        grid.addWidget(QLabel("链路"), 0, 0)
+        grid.addWidget(self.link_combo, 0, 1)
+        grid.addWidget(self.link_stack, 0, 2, 1, 3)
+        grid.addWidget(self.connect_btn, 0, 5)
+        grid.addWidget(self.disconnect_btn, 0, 6)
+        grid.addWidget(self.conn_status, 1, 0, 1, 3)
+        grid.addWidget(self.reader_serial, 1, 3, 1, 4)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(3, 1)
+        return box
+
+    def _build_hid_page(self) -> QWidget:
+        page = QWidget()
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("设备"))
+        self.device_combo = QComboBox()
+        self.device_combo.setMinimumWidth(260)
+        layout.addWidget(self.device_combo, 1)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.clicked.connect(self._refresh_devices)
+        layout.addWidget(self.refresh_btn)
+        return page
+
+    def _build_tcp_page(self) -> QWidget:
+        page = QWidget()
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("地址"))
+        self.host_edit = QLineEdit("192.168.1.168")
+        self.host_edit.setPlaceholderText("读写器 IP")
+        layout.addWidget(self.host_edit, 1)
+        layout.addWidget(QLabel("端口"))
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(8160)
+        layout.addWidget(self.port_spin)
+        return page
+
+    def _build_control_group(self) -> QGroupBox:
+        box = QGroupBox("读取控制")
+        layout = QVBoxLayout(box)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("天线"))
+        self.antenna_checks: list[tuple[int, QCheckBox]] = []
+        for n in range(1, 5):
+            cb = QCheckBox(str(n))
+            cb.setChecked(n == 1)
+            self.antenna_checks.append((n, cb))
+            top.addWidget(cb)
+        top.addSpacing(16)
+        top.addWidget(QLabel("盘点模式"))
+        self.inventory_combo = QComboBox()
+        self.inventory_combo.addItem("连续盘点（持续读取，直到停止）", True)
+        self.inventory_combo.addItem("单次盘点（每秒重发一轮）", False)
+        top.addWidget(self.inventory_combo)
+        top.addStretch(1)
+        self.trace_check = QCheckBox("报文日志")
+        self.trace_check.setToolTip("勾选后厂商 SDK 会把收发报文 hex 打印到终端")
+        self.trace_check.toggled.connect(self.backend.set_trace)
+        top.addWidget(self.trace_check)
+        layout.addLayout(top)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.start_btn = QPushButton("开始读取")
+        self.start_btn.setObjectName("startButton")
+        self.start_btn.setMinimumWidth(120)
+        self.start_btn.clicked.connect(self._start_reading)
+        self.stop_btn = QPushButton("停止读取")
+        self.stop_btn.setObjectName("stopButton")
+        self.stop_btn.setMinimumWidth(120)
+        self.stop_btn.clicked.connect(self._stop_reading)
+        self.clear_btn = QPushButton("清空列表")
+        self.clear_btn.clicked.connect(self._clear_tags)
+        self.autoscroll_check = QCheckBox("自动滚动")
+        self.autoscroll_check.setChecked(True)
+
+        bottom.addWidget(self.start_btn)
+        bottom.addWidget(self.stop_btn)
+        bottom.addWidget(self.clear_btn)
+        bottom.addSpacing(10)
+        bottom.addWidget(self.autoscroll_check)
+        bottom.addStretch(1)
+        self.elapsed_label = QLabel("读取时长 00:00")
+        self.elapsed_label.setStyleSheet("color:#6b7280;")
+        bottom.addWidget(self.elapsed_label)
+        self.stats_label = QLabel()
+        self.stats_label.setStyleSheet("color:#374151;")
+        bottom.addWidget(self.stats_label)
+        layout.addLayout(bottom)
+        return box
+
+    def _build_table_group(self) -> QGroupBox:
+        box = QGroupBox("标签列表（按 EPC 去重）")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(10, 14, 10, 10)
+
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
+        layout.addWidget(self.table)
+        return box
+
+    def _build_log_group(self) -> QGroupBox:
+        box = QGroupBox("运行日志")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(10, 14, 10, 10)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        self.log_view.setFixedHeight(118)
+        layout.addWidget(self.log_view)
+        return box
+
+    # ------------------------------------------------------------------ #
+    # 异步任务
+    # ------------------------------------------------------------------ #
+    def _run_async(
+        self,
+        fn,
+        *,
+        on_ok=None,
+        on_fail=None,
+        on_finished=None,
+        quiet: bool = False,
+    ) -> _Task:
+        if not quiet:
+            self._busy += 1
+            self._sync_ui()
+        task = _Task(fn)
+        self._tasks.add(task)
+        if on_ok is not None:
+            task.signals.ok.connect(on_ok)
+        if on_fail is not None:
+            task.signals.failed.connect(on_fail)
+
+        def _finish() -> None:
+            if not quiet:
+                self._busy = max(0, self._busy - 1)
+            self._tasks.discard(task)
+            if on_finished is not None:
+                on_finished()
+            self._sync_ui()
+
+        task.signals.finished.connect(_finish)
+        self._pool.start(task)
+        return task
+
+    # ------------------------------------------------------------------ #
+    # 连接
+    # ------------------------------------------------------------------ #
+    def _on_link_changed(self, index: int) -> None:
+        self.link_stack.setCurrentIndex(index)
+        self._sync_ui()
+
+    def _is_tcp(self) -> bool:
+        return self.link_combo.currentData() == "tcp"
+
+    def _refresh_devices(self) -> None:
+        if self.backend.connected:
+            return
+        self._log("正在枚举 USB-HID 接口…")
+        self._run_async(
+            self.backend.scan_hid,
+            on_ok=self._devices_loaded,
+            on_fail=lambda msg: self._log(f"枚举 HID 接口失败：{msg}", level="error"),
+        )
+
+    def _devices_loaded(self, devices: list[dict]) -> None:
+        self._devices = devices
+        self.device_combo.clear()
+        for dev in devices:
+            self.device_combo.addItem(self._describe(dev))
+        default = next((i for i, d in enumerate(devices) if d.get("usage_page") == 0xFF00), -1)
+        if default >= 0:
+            self.device_combo.setCurrentIndex(default)
+            self._log(f"发现 {len(devices)} 个 HID 接口，已选中厂商数据接口")
+        elif devices:
+            self._log(f"发现 {len(devices)} 个 HID 接口，但没有厂商数据接口（0xFF00）", level="warn")
+        else:
+            self._log("未发现 USB-HID 读写器；可检查 USB 连接，或改用 TCP 方式", level="warn")
+        self._sync_ui()
+
+    @staticmethod
+    def _describe(dev: dict) -> str:
+        return describe_interface(dev)
+
+    def _connect(self) -> None:
+        if self._is_tcp():
+            host = self.host_edit.text().strip()
+            if not host:
+                self._log("请先填写读写器 IP 地址", level="warn")
+                return
+            port = self.port_spin.value()
+            self._log(f"正在连接 TCP {host}:{port} …")
+            fn = lambda: self.backend.connect_tcp(host, port)  # noqa: E731
+        else:
+            index = self.device_combo.currentIndex()
+            if index < 0 or index >= len(self._devices):
+                self._log("没有可连接的 HID 设备，请点「刷新」重新枚举", level="warn")
+                return
+            dev = self._devices[index]
+            self._log("正在打开厂商数据接口…")
+            fn = lambda: self.backend.connect_hid(dev)  # noqa: E731
+
+        self._run_async(fn, on_ok=self._connected, on_fail=self._connect_failed)
+
+    def _connected(self, target: str) -> None:
+        self.conn_status.setText("● 已连接")
+        self.conn_status.setStyleSheet("color:#16a34a; font-weight:600;")
+        self._log(f"已连接：{target}")
+        self.statusBar().showMessage(f"已连接：{target}", 6000)
+        self._sync_ui()
+        self._run_async(
+            self.backend.reader_info,
+            on_ok=self._info_loaded,
+            on_fail=lambda msg: self._log(f"读取设备信息失败：{msg}", level="warn"),
+            quiet=True,
+        )
+
+    def _connect_failed(self, message: str) -> None:
+        self.conn_status.setText("● 连接失败")
+        self.conn_status.setStyleSheet("color:#dc2626; font-weight:600;")
+        self._log(message, level="error")
+        self.statusBar().showMessage("连接失败", 8000)
+
+    def _info_loaded(self, info: dict) -> None:
+        if not self.backend.connected:
+            return
+        if "error" in info:
+            self._log(f"读取设备信息失败：{info['error']}", level="warn")
+            return
+        serial = info.get("serial") or "-"
+        self.reader_serial.setText(f"序列号：{serial}")
+        self._log(f"读写器序列号：{serial}，上电 {info.get('power_on', '-')} 秒")
+        base = str(info.get("base", "")).strip()
+        app = str(info.get("app", "")).strip()
+        system = str(info.get("system", "")).strip()
+        if base or app or system:
+            self._log(f"版本：基带 {base or '-'} / 程序 {app or '-'} / 系统 {system or '-'}")
+
+    def _disconnect(self) -> None:
+        self._stop_timers()
+        self._reading = False
+        self._log("正在断开…")
+        self._run_async(self.backend.disconnect, on_ok=self._disconnected)
+
+    def _disconnected(self, _result=None) -> None:
+        self.conn_status.setText("● 未连接")
+        self.conn_status.setStyleSheet("color:#6b7280; font-weight:600;")
+        self.reader_serial.setText("")
+        self._reading = False
+        self._stop_timers()
+        self._log("已断开")
+        self.statusBar().showMessage("已断开", 5000)
+        self._sync_ui()
+
+    def _on_link_lost(self) -> None:
+        self._reading = False
+        self._stop_timers()
+        self.conn_status.setText("● 连接已断开")
+        self.conn_status.setStyleSheet("color:#dc2626; font-weight:600;")
+        self.reader_serial.setText("")
+        self._log("读写器连接意外断开", level="error")
+        self._sync_ui()
+
+    # ------------------------------------------------------------------ #
+    # 读取
+    # ------------------------------------------------------------------ #
+    def _selected_antennas(self) -> list[int]:
+        return [n for n, cb in self.antenna_checks if cb.isChecked()]
+
+    def _start_reading(self) -> None:
+        if not self.backend.connected:
+            self._log("尚未连接读写器", level="warn")
+            return
+        antennas = self._selected_antennas()
+        if not antennas:
+            self._log("请至少勾选一根天线", level="warn")
+            return
+        continuous = bool(self.inventory_combo.currentData())
+        mode_text = "连续盘点" if continuous else "单次盘点"
+
+        self._log(f"启动{mode_text}：天线 {antennas} …")
+        self._run_async(
+            lambda: self.backend.start_inventory(antennas, continuous),
+            on_ok=lambda _rc: self._reading_started(continuous),
+            on_fail=self._start_failed,
+        )
+
+    def _reading_started(self, continuous: bool) -> None:
+        self._reading = True
+        self._started_at = time.monotonic()
+        self._update_elapsed()
+        self._elapsed_timer.start()
+        if continuous:
+            self._single_timer.stop()
+        else:
+            self._single_timer.start()
+        mode_text = "连续盘点" if continuous else "单次盘点（每秒重发）"
+        self._log(f"正在读取（{mode_text}）。点击「停止读取」结束。")
+        self.statusBar().showMessage("正在读取 EPC…")
+        self._sync_ui()
+
+    def _start_failed(self, message: str) -> None:
+        self._reading = False
+        self._stop_timers()
+        self._log(message, level="error")
+        self.statusBar().showMessage("启动盘点失败", 8000)
+        self._sync_ui()
+
+    def _stop_reading(self) -> None:
+        if not self.backend.connected or not self._reading:
+            return
+        # 先让界面立即进入“停止中”，避免单次重发定时器再发盘点命令
+        self._reading = False
+        self._stop_timers()
+        self._sync_ui()
+        self._log("正在停止读取…")
+        self._run_async(
+            self.backend.stop_inventory,
+            on_ok=self._stop_finished,
+            on_fail=self._stop_failed,
+        )
+
+    def _stop_finished(self, rc) -> None:
+        if rc is None:
+            self._log("停止命令无应答，已按本地停止处理", level="warn")
+        else:
+            self._log(f"已停止读取（rtCode={rc}）")
+        self.statusBar().showMessage("已停止读取", 5000)
+
+    def _stop_failed(self, message: str) -> None:
+        self._log(f"停止命令失败：{message}（已按本地停止处理）", level="error")
+
+    def _reissue_single(self) -> None:
+        if not self._reading or self._reissuing:
+            return
+        antennas = self._selected_antennas()
+        if not antennas:
+            return
+        self._reissuing = True
+        self._run_async(
+            lambda: self.backend.reissue_inventory(antennas),
+            on_fail=self._reissue_failed,
+            on_finished=self._reissue_done,
+            quiet=True,
+        )
+
+    def _reissue_failed(self, message: str) -> None:
+        if "已请求停止" not in message:
+            self._log(f"单次盘点重发失败：{message}", level="warn")
+
+    def _reissue_done(self) -> None:
+        self._reissuing = False
+
+    def _on_inventory_over(self) -> None:
+        if self._reading:
+            self.statusBar().showMessage("本轮盘点结束，等待下一轮…", 2000)
+
+    def _stop_timers(self) -> None:
+        self._elapsed_timer.stop()
+        self._single_timer.stop()
+        self._reissuing = False
+
+    def _update_elapsed(self) -> None:
+        if not self._reading:
+            return
+        seconds = int(time.monotonic() - self._started_at)
+        self.elapsed_label.setText(f"读取时长 {seconds // 60:02d}:{seconds % 60:02d}")
+
+    # ------------------------------------------------------------------ #
+    # 标签表格
+    # ------------------------------------------------------------------ #
+    def _on_tag(self, record: TagRecord, is_new: bool) -> None:
+        # 清空列表后可能还有在途信号，按 store 现状过滤
+        if self.backend.store.get(record.epc) is None:
+            return
+
+        row = self._row_by_epc.get(record.epc)
+        if row is None:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self._row_by_epc[record.epc] = row
+            self._fill_row(row, record)
+            if self.autoscroll_check.isChecked():
+                self.table.scrollToBottom()
+        else:
+            self._update_row(row, record)
+        self._update_stats()
+
+    @staticmethod
+    def _time_text(timestamp: float) -> str:
+        return time.strftime("%H:%M:%S", time.localtime(timestamp))
+
+    def _fill_row(self, row: int, record: TagRecord) -> None:
+        values = [
+            str(row + 1),
+            record.epc,
+            str(record.count),
+            str(record.antenna),
+            str(record.rssi),
+            record.tid or "-",
+            self._time_text(record.first_seen),
+            self._time_text(record.last_seen),
+        ]
+        for col, value in enumerate(values):
+            item = QTableWidgetItem(value)
+            if col in (0, 2, 3, 4):
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if col == 1:
+                font = QFont("Menlo")
+                font.setStyleHint(QFont.StyleHint.Monospace)
+                item.setFont(font)
+                item.setToolTip(f"{record.epc}\nPC: {record.pc}\n最佳 RSSI: {record.best_rssi}")
+            if col in (6, 7):
+                item.setForeground(QColor("#6b7280"))
+            self.table.setItem(row, col, item)
+
+    def _update_row(self, row: int, record: TagRecord) -> None:
+        self.table.item(row, 2).setText(str(record.count))
+        self.table.item(row, 3).setText(str(record.antenna))
+        self.table.item(row, 4).setText(str(record.rssi))
+        self.table.item(row, 5).setText(record.tid or "-")
+        self.table.item(row, 7).setText(self._time_text(record.last_seen))
+
+    def _update_stats(self) -> None:
+        total = self.backend.store.total_reads
+        unique = self.backend.store.unique_count
+        self.stats_label.setText(f"读取次数 <b>{total}</b>　去重后 <b>{unique}</b> 张")
+
+    def _clear_tags(self) -> None:
+        self.backend.store.clear()
+        self.table.setRowCount(0)
+        self._row_by_epc.clear()
+        self._update_stats()
+        self._log("已清空标签列表")
+
+    def _table_menu(self, pos) -> None:
+        item = self.table.itemAt(pos)
+        menu = QMenu(self)
+        copy_one = QAction("复制 EPC", self)
+        copy_one.setEnabled(item is not None)
+        copy_all = QAction("复制全部 EPC", self)
+        copy_all.setEnabled(self.table.rowCount() > 0)
+        menu.addAction(copy_one)
+        menu.addAction(copy_all)
+        action = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if action is copy_one and item is not None:
+            QApplication.clipboard().setText(self.table.item(item.row(), 1).text())
+            self.statusBar().showMessage("已复制 EPC", 3000)
+        elif action is copy_all:
+            self._copy_all_epcs()
+
+    def _copy_all_epcs(self) -> None:
+        epcs = [self.table.item(row, 1).text() for row in range(self.table.rowCount())]
+        QApplication.clipboard().setText("\n".join(epcs))
+        self.statusBar().showMessage(f"已复制 {len(epcs)} 个 EPC", 3000)
+
+    # ------------------------------------------------------------------ #
+    # 日志 / 状态
+    # ------------------------------------------------------------------ #
+    def _log(self, message: str, level: str = "info") -> None:
+        prefix = {"info": "[--:--:--]", "warn": "[警告]", "error": "[错误]"}.get(level, "[----]")
+        stamp = time.strftime("%H:%M:%S")
+        if level == "info":
+            prefix = f"[{stamp}]"
+        self.log_view.appendPlainText(f"{prefix} {message}")
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _sync_ui(self) -> None:
+        connected = self.backend.connected
+        reading = self._reading
+        busy = self._busy > 0
+
+        self.refresh_btn.setEnabled(not connected and not busy)
+        self.connect_btn.setEnabled(not connected and not busy)
+        self.disconnect_btn.setEnabled(connected and not busy)
+        self.start_btn.setEnabled(connected and not reading and not busy)
+        self.stop_btn.setEnabled(connected and reading and not busy)
+        self.clear_btn.setEnabled(not busy)
+        self.trace_check.setEnabled(not connected and not busy)
+        self.link_combo.setEnabled(not connected and not busy)
+        self.link_stack.setEnabled(not connected and not busy)
+        self.inventory_combo.setEnabled(not reading and not busy)
+        for _n, cb in self.antenna_checks:
+            cb.setEnabled(not reading and not busy)
+
+    # ------------------------------------------------------------------ #
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        self._reading = False
+        self._stop_timers()
+        self._pool.waitForDone(2000)
+        try:
+            self.backend.disconnect()
+        except Exception:
+            pass
+        event.accept()
+
+
+# --------------------------------------------------------------------------- #
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="UHF 读写器 EPC 读取工具（PyQt6）")
+    parser.add_argument("--trace", action="store_true", help="打印收发报文 hex 到终端")
+    parser.add_argument("--tcp", help="启动时填好 TCP 地址，形如 192.168.1.168:8160")
+    args, qt_args = parser.parse_known_args(argv)
+
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName("UHF EPC Reader")
+    app.setApplicationDisplayName("UHF 读写器 · EPC 读取工具")
+
+    window = MainWindow(trace=args.trace)
+    if args.tcp:
+        host, _, port = args.tcp.partition(":")
+        window.link_combo.setCurrentIndex(1)
+        window.host_edit.setText(host or "192.168.1.168")
+        if port.isdigit():
+            window.port_spin.setValue(int(port))
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
