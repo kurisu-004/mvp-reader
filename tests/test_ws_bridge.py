@@ -68,14 +68,16 @@ async def scenario() -> None:
     check("桥启动成功", bridge.running, bridge.url)
 
     try:
-        # ---- 1. 客户端连上，收到 hello + snapshot ---- #
+        # ---- 1. 客户端连上，收到 hello + snapshot + status ---- #
         async with connect(bridge.url) as ws:
             first = await collect(ws, 1.0)
             kinds = [m.get("type") for m in first]
             check("收到 hello", "hello" in kinds, str(kinds))
             check("收到 snapshot", "snapshot" in kinds, str(kinds))
+            check("收到 status", "status" in kinds, str(kinds))
             snap = next((m for m in first if m.get("type") == "snapshot"), {})
             check("snapshot 带 tags 字段", "tags" in snap, str(snap.keys()))
+            check("snapshot 顶层带 round", isinstance(snap.get("round"), int), str(snap.get("round")))
 
             # ---- 2. 推送一个 EPC ---- #
             bridge.publish_tag(tag("E20034120123456789000001"))
@@ -88,6 +90,25 @@ async def scenario() -> None:
                 check("新 EPC 标记 isNew", ev.get("isNew") is True, str(ev.get("isNew")))
                 check("带读取次数", ev.get("count") == 1, str(ev.get("count")))
                 check("带 RSSI", ev.get("rssi") == 70, str(ev.get("rssi")))
+                check("带 TID", ev.get("tid") == "E2806894000000000000000A", str(ev.get("tid")))
+                check("带 round", ev.get("round") == 0, str(ev.get("round")))
+
+            # 单 writer 有序：hello → snapshot → status 必须都在首个 epc 之前
+            combined = first + msgs
+            combined_kinds = [m.get("type") for m in combined]
+            positions = {}
+            for index, kind in enumerate(combined_kinds):
+                positions.setdefault(kind, index)
+            hello_at = positions.get("hello")
+            snapshot_at = positions.get("snapshot")
+            status_at = positions.get("status")
+            epc_at = positions.get("epc")
+            check(
+                "hello/snapshot/status 均先于首个 epc",
+                None not in (hello_at, snapshot_at, status_at, epc_at)
+                and hello_at < snapshot_at < status_at < epc_at,
+                f"hello={hello_at} snapshot={snapshot_at} status={status_at} epc={epc_at}",
+            )
 
             # ---- 3. 同一 EPC 重复上报：合并成一条、计数取最新 ---- #
             for i in range(2, 6):
@@ -186,6 +207,13 @@ async def scenario() -> None:
                 if snap and snap.get("tags"):
                     check("存量标签 EPC 正确", snap["tags"][0]["epc"] == "E20034120123456789000009", "")
                     check("存量标签 isNew=False", snap["tags"][0]["isNew"] is False, str(snap["tags"][0]["isNew"]))
+                    check("存量标签带 TID", "tid" in snap["tags"][0], str(snap["tags"][0].keys()))
+                    check(
+                        "存量标签带 round",
+                        isinstance(snap["tags"][0].get("round"), int),
+                        str(snap["tags"][0].get("round")),
+                    )
+                    check("snapshot 顶层带 round", isinstance(snap.get("round"), int), str(snap.get("round")))
         finally:
             bridge2.stop()
 
@@ -253,6 +281,33 @@ async def scenario() -> None:
                     check("提示是错误级别", notices[0].get("level") == "error", str(notices[0]))
         finally:
             bridge4.stop()
+
+        # ---- 13. 待发队列有界：连发 5000 条不抛、qsize 不超过上限 ---- #
+        # flush_interval 拉长，避免 flusher 在断言前把队列排空。
+        bridge5 = EpcWebSocketBridge(
+            host="127.0.0.1",
+            port=8796,
+            flush_interval=5.0,
+            pending_maxsize=64,
+        )
+        bridge5.start()
+        try:
+            published_without_error = True
+            try:
+                for index in range(5000):
+                    bridge5.publish_tag(tag(f"E20034120123{index:06d}"))
+            except Exception as ex:  # noqa: BLE001 - 溢出策略必须保证不抛
+                published_without_error = False
+                print(f"publish_tag 抛异常：{ex}")
+            await asyncio.sleep(0.3)  # 等 call_soon_threadsafe 的回调全部执行
+            check("连发 5000 条 publish_tag 不抛异常", published_without_error)
+            check(
+                "pending 队列有界且溢出后仍有数据",
+                0 < bridge5.pending_qsize <= bridge5.pending_maxsize,
+                f"qsize={bridge5.pending_qsize} max={bridge5.pending_maxsize}",
+            )
+        finally:
+            bridge5.stop()
     finally:
         bridge.stop()
 
