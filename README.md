@@ -361,14 +361,26 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 - **读取中拔出**：链路断开、`reading` 变为 `false`（`status` 会推送）；
   重新插入后服务会**自动重连**，但**不自动恢复盘点**，必须重新下发 `start_read`。
   这是刻意的：避免在无人值守时自动开始盘点。
-- 换轮语义与 GUI 相同：每次成功的 `start_read` 开启新一轮，服务端广播
-  `clear(reason="round")` 并清空去重表。
+- 换轮语义与 GUI 相同：每次 `start_read` 请求（发送盘点命令**之前**）开启新一轮并清空上一轮，
+  服务端广播 `clear(reason="round")`；若盘点命令失败，上一轮数据也已清空。
 - 手动 `clear` 只清空当前轮数据，广播的 `clear` 不带 `reason`。
 - 写命令只校验参数并回 `notice`（`code="not_implemented"`，回显 `requestId`），
   **绝不下发任何写指令**。校验失败回 `notice`（`level="error"`，`code="invalid_write"`）。
   GUI、无界面服务与模拟器的写命令拒绝都走同一套结构化字段（`code` + `requestId`）。
 - 所有控制指令（含 WS 回调与链路事件）都进**有界控制队列（256）**，
   由主循环串行执行，SDK 调用不在 WebSocket 事件循环线程里跑。
+
+#### 已知限制
+
+- **TCP 连接尝试中收到 SIGTERM**：`connect_tcp` 调用 `GClient.openTcp((host, port))`
+  未传 timeout，SDK 默认连接超时为 **3 秒**。若 `SIGTERM` 恰好落在连接尝试中，
+  进程退出可能超过「2 秒」目标（最坏约 **4.7 秒**，含停止/断开等收尾）。
+  HID 与空闲场景已实测约 **0.1–2 秒**，满足目标。
+  缓解方式：正常路径先下发 `stop_read` 再退出；或后续核对 SDK 后给 `openTcp`
+  传入更短 timeout。
+- **写 TID 未实现**：当前版本只读取 EPC/TID；写命令仅做参数校验并回
+  `not_implemented`（见上文「写命令预留」），**不会向读写器下发任何写指令**。
+  写 TID（写标签区）属于实验性/未实现能力。
 
 ### 内存边界
 

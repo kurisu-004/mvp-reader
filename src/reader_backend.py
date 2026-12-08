@@ -463,6 +463,8 @@ class ReaderBackend:
         self.target = f"USB-HID {path}"
         return self.target
 
+    # 2026-12-08 已知限制：openTcp 未传 timeout，SDK 默认 3 秒；TCP 连接中
+    # 退出最坏约 4.7 秒，见 README 已知限制。
     def connect_tcp(self, host: str, port: int = 8160) -> str:
         """连接 TCP Server 模式的读写器，返回连接目标描述。"""
         self.disconnect()
@@ -644,7 +646,8 @@ class ReaderBackend:
     def stop_inventory(self, timeout: float = 3.0) -> int | None:
         """下发停止命令，返回读写器应答码（None 表示无应答但本地已按停止处理）。
 
-        2026-12-08 起停止不清理去重表：下一次 start_inventory 成功后才开启新轮。
+        2026-12-08 起停止不清理去重表：start_inventory 在发送盘点命令前开启新轮；
+        命令失败时上一轮已清空。
         2026-12-08 修改（review 第 1 轮修复）：发送停止命令**之前**关闭标签帧
         接收门控，避免停止应答返回后仍有尾帧进入本轮；新增可选 timeout 便于退出。
         2026-12-08 修改（review 第 2 轮修复）：停止标志在 `_send_lock` 内再次设置，
