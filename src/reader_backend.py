@@ -32,14 +32,35 @@ from uhf.reader import (  # noqa: E402
     MsgAppGetReaderInfo,
     MsgBaseInventoryEpc,
     MsgBaseStop,
+    ParamEpcReadTid,
 )
 
 ALL_ANTENNA_MASK = 0xFF
+
+# 2026-12-08 新增：盘点时请求 TID 的长度范围（单位 word，1 word = 2 字节）。
+# 厂商示例统一用 Auto + 6 word（最多 12 字节），这里只限制合理区间。
+TID_WORDS_MIN = 1
+TID_WORDS_MAX = 16
 
 
 def _normalize_epc(epc: str) -> str:
     """去重键：去掉空白并统一大写，避免大小写/空格造成重复行。"""
     return "".join((epc or "").split()).upper()
+
+
+def _normalize_tid(tid: str) -> str:
+    """TID 归一：去掉空白并统一大写（2026-12-08 新增）。"""
+    return "".join((tid or "").split()).upper()
+
+
+def tag_key(epc: str, tid: str = "") -> str:
+    """去重键：TID 非空时用 EPC+TID 复合键，TID 为空退回仅 EPC。
+
+    2026-12-08 新增。用 `|` 分隔，避免 EPC 与 TID 拼接后产生歧义。
+    """
+    epc_n = _normalize_epc(epc)
+    tid_n = _normalize_tid(tid)
+    return f"{epc_n}|{tid_n}" if tid_n else epc_n
 
 
 # --------------------------------------------------------------------------- #
@@ -70,7 +91,8 @@ class TagInfo:
             antenna=info.antId if isinstance(info.antId, int) else 0,
             rssi=info.rssi if isinstance(info.rssi, int) else 0,
             result=info.result if isinstance(info.result, int) else 0,
-            tid=info.tid or "",
+            # 2026-12-08 修改：TID 进后端时统一大写，避免大小写混杂的去重键/展示。
+            tid=_normalize_tid(info.tid or ""),
             user_data=info.userData or "",
             reserved=info.reserved or "",
         )
@@ -78,73 +100,142 @@ class TagInfo:
 
 @dataclass
 class TagRecord:
-    """去重后的标签记录。同一个 EPC 只占一条，重复读到只累加计数。"""
+    """去重后的标签记录。同一个去重键只占一条，重复读到只累加计数。"""
 
     epc: str
     pc: str = ""
     antenna: int = 0
     rssi: int = 0
     tid: str = ""
+    # 2026-12-08 新增：保留本次读取结果码。result!=0（例如 TID 访问失败）时
+    # 只要 EPC 非空仍要记录，不能把整张卡丢掉。
+    result: int = 0
     count: int = 1
     first_seen: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     best_rssi: int = 0
+    # 2026-12-08 新增：轮次编号与去重键。上游（GUI/推送）可以直接用 key
+    # 作为行键，避免同一 EPC 不同 TID 时互相覆盖。
+    round_id: int = 0
+    key: str = ""
 
 
 class TagStore:
-    """线程安全的 EPC 去重容器。
+    """线程安全的标签去重容器（按轮次隔离）。
 
     读写器的上报回调运行在 SDK 的接收线程里，界面线程同时可能清空列表，
     所以计数和字典操作都放在锁里。
+
+    2026-12-08 新增：
+    - 轮次语义：`begin_round()` 自增 round_id 并清空记录，`start_read→stop_read`
+      之间算一轮；`clear()` 只清数据、不改 round_id。
+    - 有界内存：按 TTL（默认 600s）淘汰长时间未再读到的记录；记录数超过
+      max_records（默认 4096）时淘汰最久未读的一条。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ttl: float = 600.0, max_records: int = 4096) -> None:
+        self.ttl = float(ttl)
+        self.max_records = max(1, int(max_records))
         self._lock = threading.Lock()
         self._records: dict[str, TagRecord] = {}
         self._total_reads = 0
+        self._round_id = 0
+
+    # ---- 轮次 ---- #
+    @property
+    def round_id(self) -> int:
+        """当前轮次编号，从 0 开始；每次 begin_round() 自增。"""
+        with self._lock:
+            return self._round_id
+
+    def begin_round(self) -> int:
+        """开始新一轮：自增轮次、清空记录与总计数，返回新的 round_id。"""
+        with self._lock:
+            self._round_id += 1
+            self._records.clear()
+            self._total_reads = 0
+            return self._round_id
 
     # ---- 读 ---- #
     @property
     def total_reads(self) -> int:
-        """所有上报次数之和（含重复读到的同一张卡）。"""
+        """本轮所有上报次数之和（含重复读到的同一张卡）。"""
         with self._lock:
             return self._total_reads
 
     @property
     def unique_count(self) -> int:
         with self._lock:
+            self._expire_locked(time.time())
             return len(self._records)
 
-    def get(self, epc: str) -> TagRecord | None:
+    def get(self, epc: str, tid: str = "") -> TagRecord | None:
+        """按 EPC（可选 TID）取记录，兼容旧的仅 EPC 入参。
+
+        2026-12-08 修改：TID 非空时先查 EPC+TID 精确键；未命中再回退仅 EPC
+        键；最后线性扫一遍同 EPC 的复合键记录，保证上游拿 EPC 当行键时
+        （GUI 现有写法）不会因为记录改用复合键而查不到。
+        """
+        epc_n = _normalize_epc(epc)
+        tid_n = _normalize_tid(tid)
         with self._lock:
-            return self._records.get(_normalize_epc(epc))
+            self._expire_locked(time.time())
+            if tid_n:
+                record = self._records.get(tag_key(epc_n, tid_n))
+                if record is not None:
+                    return record
+            record = self._records.get(epc_n)
+            if record is not None:
+                return record
+            for candidate in self._records.values():
+                if candidate.epc == epc_n:
+                    return candidate
+            return None
 
     def records(self) -> list[TagRecord]:
-        """按首次读取时间排序的记录快照。"""
+        """按首次读取时间排序的记录快照（只返回未超时的记录）。"""
         with self._lock:
+            self._expire_locked(time.time())
             return sorted(self._records.values(), key=lambda r: r.first_seen)
 
     # ---- 写 ---- #
     def add(self, tag: TagInfo) -> tuple[TagRecord, bool] | None:
-        """记录一次上报，返回 (记录, 是否新 EPC)；EPC 为空时返回 None。"""
-        key = _normalize_epc(tag.epc)
-        if not key:
+        """记录一次上报，返回 (记录, 是否新记录)；EPC 为空时返回 None。
+
+        2026-12-08 修改：TID 非空时按 EPC+TID 去重，TID 为空退回仅 EPC。
+        写入前先按 TTL 淘汰过期记录，新增后再按 max_records 淘汰最久未读的。
+        """
+        epc_n = _normalize_epc(tag.epc)
+        if not epc_n:
             return None
+        key = tag_key(epc_n, tag.tid)
+        tid_n = _normalize_tid(tag.tid)
         now = time.time()
         with self._lock:
+            self._expire_locked(now)
             self._total_reads += 1
             record = self._records.get(key)
             if record is None:
+                # 一次 O(n) 找出最久未读的记录并淘汰，避免每帧排序整表。
+                while len(self._records) >= self.max_records:
+                    oldest_key = min(
+                        self._records,
+                        key=lambda k: self._records[k].last_seen,
+                    )
+                    del self._records[oldest_key]
                 record = TagRecord(
-                    epc=key,
+                    epc=epc_n,
                     pc=tag.pc,
                     antenna=tag.antenna,
                     rssi=tag.rssi,
-                    tid=(tag.tid or "").upper(),
+                    tid=tid_n,
+                    result=tag.result,
                     count=1,
                     first_seen=now,
                     last_seen=now,
                     best_rssi=tag.rssi,
+                    round_id=self._round_id,
+                    key=key,
                 )
                 self._records[key] = record
                 return record, True
@@ -153,21 +244,29 @@ class TagStore:
             record.last_seen = now
             record.rssi = tag.rssi
             record.best_rssi = max(record.best_rssi, tag.rssi)
+            # 2026-12-08 新增：保留最近一次读取结果码，供界面/推送按需展示。
+            record.result = tag.result
             if tag.pc:
                 record.pc = tag.pc
             if tag.antenna:
                 record.antenna = tag.antenna
-            if tag.tid:
-                record.tid = tag.tid.upper()
+            if tid_n:
+                record.tid = tid_n
             return record, False
 
     def clear(self) -> int:
-        """清空去重表，返回清掉的条数。"""
+        """清空去重表，返回清掉的条数。2026-12-08 起不改变 round_id。"""
         with self._lock:
             count = len(self._records)
             self._records.clear()
             self._total_reads = 0
             return count
+
+    def _expire_locked(self, now: float) -> None:
+        """淘汰 last_seen 超过 TTL 的记录（调用方必须已持锁）。"""
+        stale = [key for key, record in self._records.items() if now - record.last_seen > self.ttl]
+        for key in stale:
+            del self._records[key]
 
 
 # --------------------------------------------------------------------------- #
@@ -180,7 +279,20 @@ class ReaderBackend:
     （PyQt 里用 signal 即可；Qt 会自动排队到主线程）。
     """
 
-    def __init__(self, store: TagStore | None = None) -> None:
+    def __init__(
+        self,
+        store: TagStore | None = None,
+        tid_words: int = 6,
+        tid_mode: int | None = None,
+    ) -> None:
+        # 2026-12-08 新增：盘点时请求 TID。dataLen 单位是 word，1..16 之外视为调用错误。
+        if not isinstance(tid_words, int) or not (TID_WORDS_MIN <= tid_words <= TID_WORDS_MAX):
+            raise ValueError(
+                f"tid_words 必须在 {TID_WORDS_MIN}..{TID_WORDS_MAX} 之间，收到 {tid_words!r}"
+            )
+        self.tid_words = tid_words
+        self.tid_mode = EnumG.ParamTidMode_Auto.value if tid_mode is None else int(tid_mode)
+
         self.client: GClient | None = None
         self.target = ""
         self.store = store or TagStore()
@@ -190,10 +302,14 @@ class ReaderBackend:
         self.on_inventory_over: Callable[[object], None] | None = None
         self.on_status: Callable[[str], None] | None = None
         self.on_link_lost: Callable[[], None] | None = None
+        # 2026-12-08 新增：每轮盘点成功后回调一次，参数是新的 round_id。
+        self.on_round_start: Callable[[int], None] | None = None
 
         self._send_lock = threading.RLock()
         self._reading = False
         self._stop_requested = False
+        # 2026-12-08 新增：连续 sendSynMsg 无应答的计数，成功一次即清零，供上层判断链路。
+        self.send_timeout_count = 0
 
     # ---- 状态 ---- #
     @property
@@ -203,6 +319,21 @@ class ReaderBackend:
     @property
     def is_reading(self) -> bool:
         return self._reading
+
+    @property
+    def link_healthy(self) -> bool:
+        """链路是否健康（2026-12-08 新增）。
+
+        未连接返回 False；已连接时看 SDK transport 的 keepReceived。
+        取不到 transport 时按 True 处理，避免不同 SDK 版本字段差异造成误报。
+        """
+        client = self.client
+        if client is None:
+            return False
+        transport = _find_transport(client)
+        if transport is None:
+            return True
+        return bool(getattr(transport, "keepReceived", True))
 
     # ---- 设备枚举 ---- #
     def scan_hid(self) -> list[dict]:
@@ -273,7 +404,7 @@ class ReaderBackend:
         if was_reading:
             try:
                 with self._send_lock:
-                    client.sendSynMsg(MsgBaseStop(), timeout=1.5)
+                    self._send_syn(client, MsgBaseStop(), timeout=1.5)
             except Exception:
                 pass
         try:
@@ -282,12 +413,22 @@ class ReaderBackend:
             pass
 
     # ---- 设备信息 ---- #
+    def _send_syn(self, client: GClient, msg, timeout: float = 3.0) -> int | None:
+        """统一的同步发送入口（2026-12-08 新增）：顺带维护超时计数。"""
+        rc = client.sendSynMsg(msg, timeout=timeout)
+        if rc is None:
+            self.send_timeout_count += 1
+        else:
+            # 只要收到应答（无论 rtCode 是否为 0），链路就没有超时。
+            self.send_timeout_count = 0
+        return rc
+
     def reader_info(self) -> dict:
         """读取序列号与版本信息；失败时返回 {"error": 原因}。"""
         client = self._require_client()
         info = MsgAppGetReaderInfo()
         with self._send_lock:
-            rc = client.sendSynMsg(info, timeout=3.0)
+            rc = self._send_syn(client, info, timeout=3.0)
         if rc is None:
             return {"error": "查询超时"}
         if rc != 0:
@@ -302,42 +443,66 @@ class ReaderBackend:
 
     # ---- 盘点启停 ---- #
     def start_inventory(self, antennas: list[int], continuous: bool = True) -> int:
-        """下发盘点命令。continuous=True 时读写器持续上报，直到调用 stop_inventory()。"""
-        return self._start_inventory(antennas, continuous, reset_stop=True)
+        """下发盘点命令。continuous=True 时读写器持续上报，直到调用 stop_inventory()。
+
+        2026-12-08 修改：命令受理成功后开启新一轮（清空去重表并回调 on_round_start）。
+        """
+        return self._start_inventory(antennas, continuous, reset_stop=True, new_round=True)
 
     def reissue_inventory(self, antennas: list[int]) -> int:
-        """单次盘点模式下重发一轮盘点；已经请求停止时不再发送。"""
-        return self._start_inventory(antennas, continuous=False, reset_stop=False)
+        """单次盘点模式下重发一轮盘点；已经请求停止时不再发送。
+
+        2026-12-08 修改：重发属于同一轮，不开启新轮、不清空去重表。
+        """
+        return self._start_inventory(antennas, continuous=False, reset_stop=False, new_round=False)
 
     def _start_inventory(
-        self, antennas: list[int], continuous: bool, *, reset_stop: bool
+        self,
+        antennas: list[int],
+        continuous: bool,
+        *,
+        reset_stop: bool,
+        new_round: bool = False,
     ) -> int:
         client = self._require_client()
         mask = antenna_mask(antennas) if antennas else ALL_ANTENNA_MASK
         mode = EnumG.InventoryMode_Inventory.value if continuous else EnumG.InventoryMode_Single.value
-        msg = MsgBaseInventoryEpc(mask, mode)
+        # 2026-12-08 修改：盘点命令同时请求 TID（Auto 模式，默认 6 word）。
+        msg = MsgBaseInventoryEpc(
+            mask,
+            mode,
+            readTid=ParamEpcReadTid(self.tid_mode, self.tid_words),
+        )
         with self._send_lock:
             # 停止请求可能和单次重发同时发生；在锁内判断，避免停止之后又发一轮盘点。
             if reset_stop:
                 self._stop_requested = False
             elif self._stop_requested:
                 raise RuntimeError("已请求停止读取")
-            rc = client.sendSynMsg(msg, timeout=3.0)
+            rc = self._send_syn(client, msg, timeout=3.0)
         if rc is None:
             raise RuntimeError("盘点命令超时，读写器没有应答")
         if rc != 0:
             detail = getattr(msg, "rtMsg", "") or ""
             raise RuntimeError(f"盘点命令失败：rtCode={rc} {detail}".strip())
+        # 2026-12-08 新增：只有命令受理成功才开新轮并进入读取状态；
+        # 命令失败时保持上一轮数据不变。
+        if new_round:
+            round_id = self.store.begin_round()
+            _notify(self.on_round_start, round_id)
         self._reading = True
         return rc
 
     def stop_inventory(self) -> int | None:
-        """下发停止命令，返回读写器应答码（None 表示无应答但本地已按停止处理）。"""
+        """下发停止命令，返回读写器应答码（None 表示无应答但本地已按停止处理）。
+
+        2026-12-08 起停止不清理去重表：下一次 start_inventory 成功后才开启新轮。
+        """
         client = self._require_client()
         self._stop_requested = True
         try:
             with self._send_lock:
-                return client.sendSynMsg(MsgBaseStop(), timeout=3.0)
+                return self._send_syn(client, MsgBaseStop(), timeout=3.0)
         finally:
             self._reading = False
 
@@ -353,8 +518,13 @@ class ReaderBackend:
         return self.client
 
     def _handle_epc(self, info: LogBaseEpcInfo) -> None:
+        # 2026-12-08 新增：停止后的在途尾帧直接丢弃，不能进入下一轮。
+        if not self._reading:
+            return
         tag = TagInfo.from_sdk(info)
-        if tag.result != 0 or not tag.epc.strip():
+        # 2026-12-08 修改：只有 EPC 为空才丢弃。请求 TID 后，某些卡 TID 访问失败会
+        # 让 result!=0，但 EPC 仍然有效；旧逻辑会把整张卡一起丢掉，这里保留结果码。
+        if not tag.epc.strip():
             return
         added = self.store.add(tag)
         if added is not None:
@@ -377,6 +547,18 @@ class ReaderBackend:
 # --------------------------------------------------------------------------- #
 # 小工具
 # --------------------------------------------------------------------------- #
+def _find_transport(client: GClient):
+    """从 GClient 上取到底层 transport（HidClient/TcpClient）。
+
+    2026-12-08 新增：SDK 把 transport 放在私有属性里，这里不直接写 name-mangled
+    属性名，而是遍历实例字段找带 keepReceived 的对象；不同 SDK 版本都安全。
+    """
+    for value in vars(client).values():
+        if value is not None and hasattr(value, "keepReceived"):
+            return value
+    return None
+
+
 def _notify(callback, *args) -> None:
     """回调异常不能打断 SDK 接收线程。"""
     if callback is None:

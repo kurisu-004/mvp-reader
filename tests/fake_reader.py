@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
 
 import hid
 from uhf.reader.protocol import EnumG
@@ -36,6 +37,13 @@ STATE = {
     "gpi_state": {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0},
     "inventorying": False,
     "epc_repeat": 1,  # 每轮盘点上报告警次数，用来验证去重
+    # 2026-12-08 新增：读卡与协议观测开关，供 TID / 轮次等到测试场景使用
+    "tid_present": True,  # 有值时标签上报里才会出现 PID 3（TID）
+    "epc_result": 0,  # 标签上报里 PID 2 的读取结果码
+    "present": True,  # False 时 fake_enumerate 返回空列表，模拟设备被拔出
+    "seen_mids": [],  # 设备收到的每条合法帧的 msgId，测试可断言下发了哪些命令
+    "last_inventory_cdata_hex": "",  # 最近一次盘点命令的 cData（十六进制）
+    "last_inventory_tid": None,  # 最近一次盘点请求的 (mode, dataLen)；未请求 TID 时为 None
 }
 
 
@@ -50,8 +58,12 @@ def _frame(mt_8_11: int, msg_id: int, cdata: list[int], log: bool = False) -> by
     return msg.toByte(False)
 
 
-def _epc_payload() -> list[int]:
-    """按 LogBaseEpcInfo.unPack 的格式拼一条标签上报内容。"""
+def _epc_payload(result: int = 0, tid: str | None = None) -> list[int]:
+    """按 LogBaseEpcInfo.unPack 的格式拼一条标签上报内容。
+
+    2026-12-08 修改：result 控制 PID 2 的读取结果码；tid 为 None 时不带 PID 3，
+    用来验证「只有盘点命令请求了 readTid 才回 TID」。
+    """
     buf = DynamicBuffer()
     epc = bytes.fromhex(FAKE_TAG["epc"])
     buf.putShort(len(epc))
@@ -61,12 +73,65 @@ def _epc_payload() -> list[int]:
     buf.putInt(0x01)  # PID 1: RSSI
     buf.putInt(FAKE_TAG["rssi"])
     buf.putInt(0x02)  # PID 2: 读取结果
-    buf.putInt(0)
-    tid = bytes.fromhex(FAKE_TAG["tid"])
-    buf.putInt(0x03)  # PID 3: TID
-    buf.putShort(len(tid))
-    buf.putBytes(tid)
+    buf.putInt(result)
+    if tid:
+        tid_bytes = bytes.fromhex(tid)
+        buf.putInt(0x03)  # PID 3: TID
+        buf.putShort(len(tid_bytes))
+        buf.putBytes(tid_bytes)
     return list(buf.tobytes())
+
+
+def _parse_inventory_tid(cdata: list[int]) -> tuple[int, int] | None:
+    """从盘点命令 cData 里解析可选的 readTid 参数。
+
+    实际 SDK 编码（DynamicBuffer.putInt 写 1 字节）：
+        antennaEnable(4B) + inventoryMode(1B) + PID(1B) + ...
+    2026-12-08 新增：命中 PID 0x02 时，其后依次是 mode(1B)、dataLen(1B)。
+    本函数只服务于假读写器，不追求兼容其它 SDK 版本。
+    """
+    idx = 5  # 4 字节天线使能 + 1 字节盘点模式
+    while idx < len(cdata):
+        pid = cdata[idx]
+        idx += 1
+        if pid == 0x01:  # 过滤参数：len(2B) + 内容
+            if idx + 2 > len(cdata):
+                break
+            flen = (cdata[idx] << 8) | cdata[idx + 1]
+            idx += 2 + flen
+        elif pid == 0x02:  # TID 参数：mode(1B) + dataLen(1B)
+            if idx + 2 > len(cdata):
+                break
+            return cdata[idx], cdata[idx + 1]
+        else:
+            break
+    return None
+
+
+@dataclass
+class _FakeEpcInfo:
+    """LogBaseEpcInfo 的轻量替身，字段名与 TagInfo.from_sdk 读取的一致。"""
+
+    epc: str = ""
+    tid: str = ""
+    pc: str = "3000"
+    antId: int = 1
+    rssi: int = 72
+    result: int = 0
+    userData: str = ""
+    reserved: str = ""
+
+
+def make_epc_info(
+    epc: str = "",
+    tid: str = "",
+    pc: str = "3000",
+    antenna: int = 1,
+    rssi: int = 72,
+    result: int = 0,
+) -> _FakeEpcInfo:
+    """构造一条能被 TagInfo.from_sdk 消费的假标签上报，供单元测试直接调用。"""
+    return _FakeEpcInfo(epc=epc, tid=tid, pc=pc, antId=antenna, rssi=rssi, result=result)
 
 
 class FakeHidDevice:
@@ -93,20 +158,28 @@ class FakeHidDevice:
         payload = bytes(data[1:])
         frame = payload.rstrip(b"\x00")
         for reply in self._handle(frame):
-            self._push(reply)
+            # 2026-12-08 新增：标签帧在入队时打标记，read() 里稍作延迟。
+            # 盘点应答先于标签帧入队，延迟保证调用方在收到应答后有时间把
+            # 后端切到「读取中」，避免假读写器太快时标签帧先于状态切换到达。
+            is_tag = len(reply) > 4 and reply[4] == EnumG.BaseLogMid_Epc.value
+            self._push(reply, is_tag=is_tag)
 
     def read(self, size, timeout_ms=0):
         with self._lock:
             if self._out:
-                return self._out.pop(0)
+                report, is_tag = self._out.pop(0)
+                if is_tag:
+                    # 模拟真实空口读卡延迟；同时给后端状态切换留出时间片。
+                    time.sleep(0.02)
+                return report
         time.sleep(0.02)
         return b""
 
     # --- 协议应答 --- #
-    def _push(self, frame: bytes):
+    def _push(self, frame: bytes, *, is_tag: bool = False):
         report = frame + b"\x00" * (64 - len(frame))
         with self._lock:
-            self._out.append(report)
+            self._out.append((report, is_tag))
 
     def _handle(self, frame: bytes) -> list[bytes]:
         if not frame or frame[0] != 0x5A:
@@ -114,15 +187,30 @@ class FakeHidDevice:
         msg = Message().new(frame.hex())
         if not msg or not msg.checkCrc():
             return []
+        # 2026-12-08 新增：记录设备收到的每条合法帧，测试据此断言服务下发了哪些命令。
+        STATE["seen_mids"].append(msg.msgId)
         base = EnumG.Msg_Type_Bit_Base.value
         app = EnumG.Msg_Type_Bit_App.value
         out: list[bytes] = []
 
         if msg.mt_8_11 == base and msg.msgId == EnumG.BaseMid_InventoryEpc.value:
             STATE["inventorying"] = True
+            # 2026-12-08 新增：记录盘点命令的 cData，并解析是否请求了 readTid。
+            # 只有请求了 TID 且 tid_present 为真时才在标签上报里回 PID 3。
+            cdata = list(msg.cData)
+            STATE["last_inventory_cdata_hex"] = bytes(cdata).hex()
+            STATE["last_inventory_tid"] = _parse_inventory_tid(cdata)
+            tid = FAKE_TAG["tid"] if STATE["last_inventory_tid"] is not None and STATE["tid_present"] else None
             out.append(_frame(base, msg.msgId, [0x00]))
             for _ in range(max(1, int(STATE["epc_repeat"]))):
-                out.append(_frame(base, EnumG.BaseLogMid_Epc.value, _epc_payload(), log=True))
+                out.append(
+                    _frame(
+                        base,
+                        EnumG.BaseLogMid_Epc.value,
+                        _epc_payload(result=STATE["epc_result"], tid=tid),
+                        log=True,
+                    )
+                )
             out.append(_frame(base, EnumG.BaseLogMid_EpcOver.value, [0x00], log=True))
             return out
 
@@ -233,6 +321,9 @@ def install():
         return FakeHidDevice()
 
     def fake_enumerate(vid=0, pid=0):
+        # 2026-12-08 新增：present=False 模拟设备被拔出，枚举不到任何接口。
+        if not STATE.get("present", True):
+            return []
         if vid != VID or pid != PID:
             return []
         return [

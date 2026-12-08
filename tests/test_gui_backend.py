@@ -128,7 +128,6 @@ def test_backend() -> None:
     stop_rc = backend.stop_inventory()
     check("停止命令被受理", stop_rc == 0, str(stop_rc))
     check("停止后退出读取状态", not backend.is_reading)
-    total_after_stop = backend.store.total_reads
 
     try:
         backend.reissue_inventory([1])
@@ -136,14 +135,27 @@ def test_backend() -> None:
     except RuntimeError as ex:
         check("停止后单次重发被拒绝", "已请求停止" in str(ex), str(ex))
 
-    # ---- 4. 单次盘点模式重发 ---- #
+    # ---- 4. 单次盘点模式重发（2026-12-08：start 开启新一轮，计数从 1 重新累计） ---- #
     backend.start_inventory([1], continuous=False)
     check("单次盘点进入读取状态", backend.is_reading)
     check(
-        "单次盘点也能读到上报",
-        wait_until(lambda: backend.store.total_reads > total_after_stop),
+        "新一轮重新收到上报",
+        wait_until(lambda: backend.store.total_reads >= fake_reader.STATE["epc_repeat"]),
         str(backend.store.total_reads),
     )
+    check("新一轮去重后只有 1 张", backend.store.unique_count == 1, str(backend.store.unique_count))
+    record = backend.store.records()[0]
+    check(
+        "新一轮计数从 1 重新累计到本轮次数",
+        record.count == fake_reader.STATE["epc_repeat"],
+        str(record.count),
+    )
+    check(
+        "新一轮 total_reads 等于本轮次数",
+        backend.store.total_reads == fake_reader.STATE["epc_repeat"],
+        str(backend.store.total_reads),
+    )
+    check("新一轮记录 round_id 为 2", record.round_id == 2, str(record.round_id))
     backend.stop_inventory()
     check("单次盘点后仍是同一张卡", backend.store.unique_count == 1)
 

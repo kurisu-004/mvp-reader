@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""不接硬件验证轮次语义、TTL/容量上限与在途帧门控。
+
+    uv run python tests/test_round_store.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "src"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import fake_reader  # noqa: E402
+
+FAILED: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" -> {detail}" if detail else ""))
+    if not ok:
+        FAILED.append(name)
+
+
+def wait_until(predicate, timeout: float = 4.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def reset_state(*, epc_repeat: int = 1) -> None:
+    fake_reader.STATE["tid_present"] = True
+    fake_reader.STATE["epc_result"] = 0
+    fake_reader.STATE["present"] = True
+    fake_reader.STATE["epc_repeat"] = epc_repeat
+    fake_reader.STATE["seen_mids"].clear()
+    fake_reader.STATE["last_inventory_cdata_hex"] = ""
+    fake_reader.STATE["last_inventory_tid"] = None
+
+
+def test_store_round_semantics() -> None:
+    from reader_backend import TagInfo, TagStore
+
+    store = TagStore()
+    check("初始 round_id 为 0", store.round_id == 0, str(store.round_id))
+    store.add(TagInfo(epc="AAA111", tid="E280", antenna=1))
+    store.add(TagInfo(epc="BBB222", tid="E280", antenna=1))
+    check("起始轮两张卡", store.unique_count == 2, str(store.unique_count))
+    check("起始轮总读取 2", store.total_reads == 2, str(store.total_reads))
+
+    round_id = store.begin_round()
+    check("begin_round 返回自增后的轮次", round_id == 1, str(round_id))
+    check("begin_round 后 round_id 递增", store.round_id == 1, str(store.round_id))
+    check("begin_round 后记录清空", store.unique_count == 0, str(store.unique_count))
+    check("begin_round 后总读取归零", store.total_reads == 0, str(store.total_reads))
+    check("begin_round 后 records 为空", store.records() == [])
+
+    added = store.add(TagInfo(epc="AAA111", tid="E280", antenna=1))
+    check("两轮之间同一 EPC 重新是新记录", added is not None and added[1] is True)
+    if added:
+        record = added[0]
+        check("新一轮首次计数为 1", record.count == 1, str(record.count))
+        check("记录带当前轮 round_id", record.round_id == 1, str(record.round_id))
+        check("记录带去重键", record.key == "AAA111|E280", record.key)
+
+    again = store.add(TagInfo(epc="AAA111", tid="E280", antenna=2))
+    check("轮内同一 EPC+TID 去重", again is not None and again[1] is False)
+    if again:
+        check("轮内重复计数累加", again[0].count == 2, str(again[0].count))
+
+    other_tid = store.add(TagInfo(epc="AAA111", tid="E281", antenna=1))
+    check("同 EPC 不同 TID 算新记录", other_tid is not None and other_tid[1] is True)
+    check("复合键下共 2 条", store.unique_count == 2, str(store.unique_count))
+
+    # 兼容旧的仅 EPC 入参：应能在复合键记录里找到同 EPC 的记录
+    found = store.get("aaa111")
+    check("get(epc) 兼容复合键记录", found is not None and found.epc == "AAA111", repr(found))
+
+    # clear 不改 round_id
+    cleared = store.clear()
+    check("clear 返回条数", cleared == 2, str(cleared))
+    check("clear 不改 round_id", store.round_id == 1, str(store.round_id))
+    check("clear 后记录为空", store.unique_count == 0 and store.total_reads == 0)
+
+
+def test_store_ttl_and_capacity() -> None:
+    from reader_backend import TagInfo, TagStore
+
+    store = TagStore(ttl=0.2)
+    store.add(TagInfo(epc="TTL111", tid="E280"))
+    check("TTL 内记录存在", store.unique_count == 1, str(store.unique_count))
+    time.sleep(0.3)
+    check("超过 TTL 后 records 为空", store.records() == [], str(store.records()))
+    check("超过 TTL 后 unique_count 归零", store.unique_count == 0, str(store.unique_count))
+
+    bounded = TagStore(max_records=3)
+    for i in range(5):
+        bounded.add(TagInfo(epc=f"CAP{i}", tid="E280", antenna=1))
+    check("超过上限后只保留 3 条", bounded.unique_count == 3, str(bounded.unique_count))
+    kept = {r.epc for r in bounded.records()}
+    check("淘汰最久未读，保留最近 3 条", kept == {"CAP2", "CAP3", "CAP4"}, str(sorted(kept)))
+    check("总读取次数不受容量淘汰影响", bounded.total_reads == 5, str(bounded.total_reads))
+
+
+def test_backend_round_lifecycle() -> None:
+    from reader_backend import ReaderBackend, TagInfo
+
+    reset_state(epc_repeat=1)
+    backend = ReaderBackend()
+    rounds: list[int] = []
+    backend.on_round_start = rounds.append
+
+    try:
+        dev = backend.default_hid()
+        assert dev is not None
+        backend.connect_hid(dev)
+
+        # 开始前人为塞一条旧数据，验证 start 成功后会被清空
+        backend.store.add(TagInfo(epc="OLD0001", tid="E280", antenna=1))
+        check("开始前有一张旧卡", backend.store.unique_count == 1, str(backend.store.unique_count))
+
+        rc = backend.start_inventory([1], continuous=True)
+        check("连续盘点命令被受理", rc == 0, str(rc))
+        check("start 成功后 round_id 变为 1", backend.store.round_id == 1, str(backend.store.round_id))
+        check("start 成功后旧记录被清空", backend.store.get("OLD0001") is None)
+        check("on_round_start 恰好回调一次", rounds == [1], str(rounds))
+        check("start 后进入读取状态", backend.is_reading)
+
+        # reissue 属于同一轮，不改变 round_id、不回调
+        rc2 = backend.reissue_inventory([1])
+        check("重发盘点命令被受理", rc2 == 0, str(rc2))
+        check("reissue 不改变 round_id", backend.store.round_id == 1, str(backend.store.round_id))
+        check("reissue 不回调 on_round_start", rounds == [1], str(rounds))
+
+        check(
+            "本轮收到标签上报",
+            wait_until(lambda: backend.store.total_reads >= 1),
+            str(backend.store.total_reads),
+        )
+
+        # 停止不清空；下一次 start 才清空
+        stop_rc = backend.stop_inventory()
+        check("停止命令被受理", stop_rc == 0, str(stop_rc))
+        check("停止后退出读取状态", not backend.is_reading)
+        check("停止后本轮记录保留", backend.store.unique_count == 1, str(backend.store.unique_count))
+
+        # 停止后的在途帧（直接调用回调）必须被丢弃
+        before = backend.store.total_reads
+        backend._handle_epc(
+            fake_reader.make_epc_info(epc="LATE001", tid="E280", result=0)
+        )
+        check(
+            "停止后的在途标签帧被丢弃",
+            backend.store.total_reads == before and backend.store.get("LATE001") is None,
+            str(backend.store.total_reads),
+        )
+
+        # 第二次 start 开新轮
+        rc3 = backend.start_inventory([1], continuous=True)
+        check("第二次 start 被受理", rc3 == 0, str(rc3))
+        check("第二次 start 后 round_id 变为 2", backend.store.round_id == 2, str(backend.store.round_id))
+        check("on_round_start 每轮各回调一次", rounds == [1, 2], str(rounds))
+        check(
+            "新轮重新累计计数",
+            wait_until(lambda: backend.store.total_reads >= 1),
+            str(backend.store.total_reads),
+        )
+        record = backend.store.records()[0]
+        check("新轮同一张卡重新计数为 1", record.count == 1, str(record.count))
+        check("新轮记录 round_id 为 2", record.round_id == 2, str(record.round_id))
+        check("新轮 total_reads 等于本轮次数", backend.store.total_reads == 1, str(backend.store.total_reads))
+
+        # 读取中 result!=0 但 EPC 非空仍记录
+        backend._handle_epc(
+            fake_reader.make_epc_info(epc="FAIL001", tid="E280", result=1)
+        )
+        failed = backend.store.get("FAIL001")
+        check("result!=0 且 EPC 非空仍记录", failed is not None, repr(failed))
+        if failed is not None:
+            check("记录保留 result 码", failed.result == 1, str(failed.result))
+    finally:
+        backend.disconnect()
+
+
+def main() -> int:
+    restore = fake_reader.install()
+    try:
+        test_store_round_semantics()
+        test_store_ttl_and_capacity()
+        test_backend_round_lifecycle()
+    finally:
+        reset_state()
+        restore()
+
+    print("=" * 60)
+    if FAILED:
+        print(f"FAILED ({len(FAILED)}): " + ", ".join(FAILED))
+        return 1
+    print("ALL PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
