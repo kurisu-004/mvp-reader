@@ -325,6 +325,46 @@ def main() -> int:
             str(write_notices[-1:]),
         )
 
+        # 2026-12-08 新增（review 第 1 轮修复）：校验失败也走结构化 notice，
+        # 带 code=invalid_write 与 requestId。
+        client.send(
+            {
+                "type": "command",
+                "action": "write",
+                "requestId": "r-bad",
+                "area": 9,
+                "start": 1,
+                "data": "3000",
+            }
+        )
+        msgs = client.wait_for(
+            lambda m: any(
+                x.get("type") == "notice" and x.get("requestId") == "r-bad" for x in m
+            ),
+            timeout=5,
+            pump=app.processEvents,
+        )
+        bad_notices = [
+            x
+            for x in msgs
+            if x.get("type") == "notice" and x.get("requestId") == "r-bad"
+        ]
+        check(
+            "非法 write 回 code=invalid_write",
+            bool(bad_notices) and bad_notices[-1].get("code") == "invalid_write",
+            str(bad_notices[-1:]),
+        )
+        check(
+            "非法 write 回显 requestId",
+            bool(bad_notices) and bad_notices[-1].get("requestId") == "r-bad",
+            str(bad_notices[-1:]),
+        )
+        check(
+            "非法 write 提示级别为 error",
+            bool(bad_notices) and bad_notices[-1].get("level") == "error",
+            str(bad_notices[-1:]),
+        )
+
         # ---- 前端下发 start_read：桌面端应真的开始盘点 ---- #
         window.stop_btn.click()
         wait_until(app, lambda: not window._reading and window._busy == 0)

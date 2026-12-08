@@ -127,24 +127,30 @@ def _handle_write(payload: dict, bridge: EpcWebSocketBridge) -> None:
     """写命令只做校验并明确拒绝，绝不向任何设备下发写操作。
 
     2026-12-08 新增（R7）：校验失败 notify error（invalid_write），
-    校验通过 notify warn（not_implemented）；两条消息都带 requestId，
-    便于前端把结果与请求关联起来。
+    校验通过 notify warn（not_implemented）。
+    2026-12-08 修改（review 第 1 轮修复）：两条通知都改为结构化 notice，
+    带 code 与 requestId，前端可把结果与请求关联起来。
     """
     raw = payload if isinstance(payload, dict) else {}
     request, reason = parse_write_command(raw)
     raw_request_id = raw.get("requestId", raw.get("request_id", ""))
     request_id = str(raw_request_id).strip() if raw_request_id is not None else ""
     if request is None:
-        bridge.notify(
-            "error",
-            f"写命令校验失败（{ERROR_INVALID_WRITE}）：{reason}"
-            f"（requestId={request_id or '(空)'}）",
+        bridge.publish_event(
+            "notice",
+            level="error",
+            message=f"写命令校验失败：{reason}",
+            code=ERROR_INVALID_WRITE,
+            requestId=request_id,
         )
         return
     response = not_implemented_response(request)
-    bridge.notify(
-        "warn",
-        f"{response['message']}（code=not_implemented，requestId={request.request_id}）",
+    bridge.publish_event(
+        "notice",
+        level="warn",
+        message=response["message"],
+        code=response.get("code", ""),
+        requestId=response.get("requestId", ""),
     )
 
 

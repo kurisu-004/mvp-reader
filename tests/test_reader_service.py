@@ -225,6 +225,25 @@ def test_help() -> None:
         rc = 0 if ex.code in (None, 0) else int(ex.code)
     check("main(['--help']) 退出码 0", rc == 0, str(rc))
 
+    # 2026-12-08 新增（review 第 1 轮修复）：CLI 非法值必须以退出码 2 拒绝。
+    def _rejects(args: list[str]) -> bool:
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                reader_service.build_parser().parse_args(args)
+        except SystemExit as ex:
+            return ex.code == 2
+        return False
+
+    for label, args in (
+        ("--poll-interval=0", ["--poll-interval", "0"]),
+        ("--ttl=-1", ["--ttl", "-1"]),
+        ("--ws-port=70000", ["--ws-port", "70000"]),
+        ("--ws-port=0", ["--ws-port", "0"]),
+        ("--tid-words=17", ["--tid-words", "17"]),
+    ):
+        check(f"CLI 拒绝 {label}", _rejects(args))
+
 
 def test_no_pyqt() -> None:
     pyqt_modules = [name for name in sys.modules if name.startswith("PyQt6")]
@@ -393,6 +412,36 @@ def test_hid_lifecycle() -> None:
             str(last_status(msgs)),
         )
 
+        # 2026-12-08 新增（review 第 1 轮修复）：读取中重复 start_read 不重开轮。
+        round_before_dup = service.store.round_id
+        inventory_before_dup = fake_reader.STATE["seen_mids"].count(INVENTORY_MID)
+        client.send({"type": "command", "action": "start_read"})
+        msgs = client.wait_for(
+            lambda m: any(
+                x.get("type") == "notice"
+                and x.get("level") == "info"
+                and "已经在读取中" in x.get("message", "")
+                for x in m
+            ),
+            timeout=1.5,
+        )
+        check(
+            "读取中重复 start_read 回「已经在读取中」",
+            any(
+                x.get("type") == "notice"
+                and x.get("level") == "info"
+                and "已经在读取中" in x.get("message", "")
+                for x in msgs
+            ),
+            str([x for x in msgs if x.get("type") == "notice"][-1:]),
+        )
+        check(
+            "重复 start_read 不重开轮、不重发盘点",
+            service.store.round_id == round_before_dup
+            and fake_reader.STATE["seen_mids"].count(INVENTORY_MID) == inventory_before_dup,
+            f"round={service.store.round_id} mids={fake_reader.STATE['seen_mids']}",
+        )
+
         status_before_stop = len(client.snapshot())
         client.send({"type": "command", "action": "stop_read"})
         check(
@@ -547,12 +596,43 @@ def test_tcp_backoff() -> None:
     check("断线回调后不自动开始盘点", not started and not service.backend.is_reading, str(started))
 
 
+def test_stale_link_lost_ignored() -> None:
+    """2026-12-08 新增（review 第 1 轮修复）：旧连接代次的断线事件被忽略。"""
+    config = reader_service.ServiceConfig(tcp=("127.0.0.1", 8160), poll_interval=0.1)
+    service = reader_service.ReaderService(config)
+    service._clock = lambda: 100.0
+    service._connection_generation = 3
+    service._next_retry_at = 100.0
+    service._on_link_lost()  # 捕获发生时代次 3
+    service._connection_generation = 4  # 模拟已重连进入新代次
+    service._drain_commands()
+    check(
+        "旧连接代次的断线事件不触发退避",
+        service._next_retry_at == 100.0,
+        str(service._next_retry_at),
+    )
+
+    # 当前代次的事件仍然生效。
+    service._next_retry_at = 100.0
+    service._on_link_lost()
+    service._drain_commands()
+    check(
+        "当前连接代次的断线事件触发退避",
+        service._next_retry_at > 100.0,
+        str(service._next_retry_at),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 9：内存有界
 # --------------------------------------------------------------------------- #
 def test_bounded_memory() -> None:
+    # 2026-12-08 修改（review 第 1 轮修复）：显式指定 8772，避免默认 8765
+    # 与运行中的 GUI/demo 抢端口导致脚本直接抛 RuntimeError。
     service = reader_service.ReaderService(
-        reader_service.ServiceConfig(max_records=256, ttl=600.0, tid_words=6)
+        reader_service.ServiceConfig(
+            ws_port=8772, max_records=256, ttl=600.0, tid_words=6
+        )
     )
     service.bridge.start()
     try:
@@ -585,6 +665,45 @@ def test_bounded_memory() -> None:
     finally:
         service.bridge.stop()
     check("桥已停止", not service.bridge.running)
+
+
+# --------------------------------------------------------------------------- #
+# 10b：读取中请求停止（模拟 SIGTERM）2 秒内退出
+# --------------------------------------------------------------------------- #
+def test_stop_while_reading() -> None:
+    """2026-12-08 新增（review 第 1 轮修复）：fake 读写器立即应答，
+
+    验证「读取中」退出路径（stop_inventory + disconnect 放到独立线程）也能
+    在 2 秒内结束，而不是只测空闲场景。
+    """
+    reset_fake()
+    service, thread = start_service(poll_interval=0.1, ws_port=8772)
+    client = WsClient(service.bridge.url)
+    client.start()
+    try:
+        check("读取中用例：服务已连接", wait_until(lambda: service.backend.connected, timeout=2.0))
+        client.send({"type": "command", "action": "start_read"})
+        check(
+            "读取中用例：已进入读取状态",
+            wait_until(lambda: service.backend.is_reading, timeout=2.0),
+            str(service.backend.is_reading),
+        )
+        started = time.monotonic()
+        # 与信号处理函数相同：只置停止事件，不碰队列/锁。
+        service.request_stop()
+        thread.join(timeout=2.0)
+        elapsed = time.monotonic() - started
+        check(
+            "读取中请求停止 2 秒内退出",
+            not thread.is_alive() and elapsed <= 2.0,
+            f"alive={thread.is_alive()} elapsed={elapsed:.2f}s",
+        )
+    finally:
+        client.stop()
+        if thread.is_alive():
+            service.stop()
+            thread.join(timeout=3.0)
+        reset_fake()
 
 
 # --------------------------------------------------------------------------- #
@@ -643,7 +762,9 @@ def main() -> int:
         test_hid_lifecycle()
         test_write_rejected()
         test_tcp_backoff()
+        test_stale_link_lost_ignored()
         test_bounded_memory()
+        test_stop_while_reading()
         test_sigterm()
     finally:
         restore()

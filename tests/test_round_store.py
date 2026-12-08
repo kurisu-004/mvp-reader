@@ -109,6 +109,58 @@ def test_store_ttl_and_capacity() -> None:
     check("总读取次数不受容量淘汰影响", bounded.total_reads == 5, str(bounded.total_reads))
 
 
+def test_tid_mixed_single_row() -> None:
+    """2026-12-08 新增（review 第 1 轮修复）：同一 EPC 的 TID 时有时无不拆成两行。"""
+    from reader_backend import TagInfo, TagStore
+
+    store = TagStore()
+    first = store.add(TagInfo(epc="MIX111", tid="", antenna=1))
+    check("先无 TID 时新建仅 EPC 记录", first is not None and first[1] is True, repr(first))
+    check("仅 EPC 键为 EPC", first is not None and first[0].key == "MIX111", repr(first))
+
+    second = store.add(TagInfo(epc="MIX111", tid="E280", antenna=1))
+    check("后到 TID 时迁移而非新建", second is not None and second[1] is False, repr(second))
+    check("迁移后仍只有一条", store.unique_count == 1, str(store.unique_count))
+    migrated = store.get("MIX111", "E280")
+    check("迁移后 key 为复合键", migrated is not None and migrated.key == "MIX111|E280", repr(migrated))
+    check("迁移后索引已更新", store.get_by_key("MIX111|E280") is not None)
+    check("旧仅 EPC 键已不存在", store.get_by_key("MIX111") is None)
+
+    third = store.add(TagInfo(epc="MIX111", tid="", antenna=2))
+    check("再缺失 TID 时更新同一记录", third is not None and third[1] is False, repr(third))
+    check("仍只有一条", store.unique_count == 1, str(store.unique_count))
+    check("空 TID 不覆盖已有 TID", store.get("MIX111", "E280").tid == "E280")
+
+    # get(epc, tid) 必须精确：不存在的 TID 不回退到别的 TID。
+    check("get(epc, 不存在的 TID) 返回 None", store.get("MIX111", "E999") is None)
+    # get(epc) 兼容入口仍能命中复合键记录。
+    check("get(epc) 仍命中复合键记录", store.get("MIX111") is not None)
+
+
+def test_link_healthy() -> None:
+    """2026-12-08 新增（review 第 1 轮修复）：连续发送超时参与链路健康判断。"""
+    from reader_backend import ReaderBackend, SEND_TIMEOUT_LIMIT
+
+    backend = ReaderBackend()
+    check("未连接时 link_healthy=False", backend.link_healthy is False)
+
+    class _DummyTransport:
+        keepReceived = True
+
+    class _DummyClient:
+        def __init__(self) -> None:
+            self.transport = _DummyTransport()
+
+    backend.client = _DummyClient()
+    backend.send_timeout_count = 0
+    check("keepReceived 且无超时 -> link_healthy=True", backend.link_healthy is True)
+    backend.send_timeout_count = SEND_TIMEOUT_LIMIT - 1
+    check("超时低于阈值 -> link_healthy=True", backend.link_healthy is True)
+    backend.send_timeout_count = SEND_TIMEOUT_LIMIT
+    check("连续超时达到阈值 -> link_healthy=False", backend.link_healthy is False)
+    backend.client = None
+
+
 def test_backend_round_lifecycle() -> None:
     from reader_backend import ReaderBackend, TagInfo
 
@@ -194,6 +246,8 @@ def main() -> int:
     try:
         test_store_round_semantics()
         test_store_ttl_and_capacity()
+        test_tid_mixed_single_row()
+        test_link_healthy()
         test_backend_round_lifecycle()
     finally:
         reset_state()

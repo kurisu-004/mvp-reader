@@ -50,7 +50,8 @@ def main() -> int:
     restore = fake_reader.install()
     fake_reader.STATE["epc_repeat"] = 3
     app = QApplication.instance() or QApplication([])
-    window = reader_gui.MainWindow()
+    # 2026-12-08 修改（review 第 1 轮修复）：离屏测试禁用 WS，避免绑定默认 8765。
+    window = reader_gui.MainWindow(ws_enabled=False)
     window.show()
     try:
         # ---- 1. 枚举设备 ---- #
@@ -182,6 +183,31 @@ def main() -> int:
         window.clear_btn.click()
         check("清空后表格为空", window.table.rowCount() == 0)
         check("清空后去重计数归零", window.backend.store.unique_count == 0)
+
+        # ---- 8. 表格行上限（review 第 1 轮修复） ---- #
+        from reader_backend import TagInfo
+
+        window._max_rows = 4
+        epcs = [f"E2CAP{index:08X}" for index in range(6)]
+        for epc in epcs:
+            added = window.backend.store.add(
+                TagInfo(epc=epc, tid="E280689400000000000000A1", antenna=1, rssi=50)
+            )
+            if added is not None:
+                window._on_tag(*added)
+        app.processEvents()
+        check("表格行数不超过上限", window.table.rowCount() <= 4, str(window.table.rowCount()))
+        check(
+            "超限后最后一行是最新标签",
+            window.table.rowCount() > 0 and window.table.item(window.table.rowCount() - 1, 1).text() == epcs[-1],
+            window.table.item(window.table.rowCount() - 1, 1).text() if window.table.rowCount() else "",
+        )
+        check(
+            "超限后行键索引与表格行数一致",
+            len(window._row_by_key) == window.table.rowCount()
+            and len(window._row_keys) == window.table.rowCount(),
+            f"dict={len(window._row_by_key)} keys={len(window._row_keys)} rows={window.table.rowCount()}",
+        )
 
     finally:
         window.close()

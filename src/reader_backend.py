@@ -1,4 +1,8 @@
-"""读写器后端：连接、盘点启停、标签上报与 EPC 去重。
+"""读写器后端：连接、盘点启停、标签上报与按轮 EPC/TID 去重。
+
+2026-12-08 修改：去重语义从「仅按 EPC」升级为「按轮 + EPC/TID 复合键」——
+一次盘点算一轮，轮内 TID 非空按 EPC+TID 去重，TID 缺失退回仅按 EPC；
+同一张卡在 TID 时有时无时不会拆成两行。
 
 这一层不依赖任何 GUI 库，方便在无显示环境（CI / 无 HID 权限）下用假读写器测试。
 界面层 `reader_gui.py` 只负责把这里的状态和回调画到窗口上。
@@ -41,6 +45,9 @@ ALL_ANTENNA_MASK = 0xFF
 # 厂商示例统一用 Auto + 6 word（最多 12 字节），这里只限制合理区间。
 TID_WORDS_MIN = 1
 TID_WORDS_MAX = 16
+
+# 2026-12-08 新增：连续 sendSynMsg 超时达到该次数即判定链路不健康（review 第 1 轮修复）。
+SEND_TIMEOUT_LIMIT = 3
 
 
 def _normalize_epc(epc: str) -> str:
@@ -138,6 +145,9 @@ class TagStore:
         self.max_records = max(1, int(max_records))
         self._lock = threading.Lock()
         self._records: dict[str, TagRecord] = {}
+        # 2026-12-08 新增：epc -> 当前 key 的二级索引，供 add 的 O(1) 查找，
+        # 避免同一张卡 TID 时有时无时被拆成两行（review 第 1 轮修复）。
+        self._epc_index: dict[str, str] = {}
         self._total_reads = 0
         self._round_id = 0
 
@@ -153,6 +163,7 @@ class TagStore:
         with self._lock:
             self._round_id += 1
             self._records.clear()
+            self._epc_index.clear()
             self._total_reads = 0
             return self._round_id
 
@@ -170,27 +181,39 @@ class TagStore:
             return len(self._records)
 
     def get(self, epc: str, tid: str = "") -> TagRecord | None:
-        """按 EPC（可选 TID）取记录，兼容旧的仅 EPC 入参。
+        """按 EPC（可选 TID）取记录。
 
-        2026-12-08 修改：TID 非空时先查 EPC+TID 精确键；未命中再回退仅 EPC
-        键；最后线性扫一遍同 EPC 的复合键记录，保证上游拿 EPC 当行键时
-        （GUI 现有写法）不会因为记录改用复合键而查不到。
+        2026-12-08 修改（review 第 1 轮修复）：TID 非空时**只查精确复合键**，
+        不再回退到不同 TID 的记录（旧实现可能误命中另一 TID）；TID 为空时
+        先查仅 EPC 键，再线性回退到同 EPC 的复合键记录，保持 `get(epc)`
+        作为兼容入口的既有语义。
         """
         epc_n = _normalize_epc(epc)
         tid_n = _normalize_tid(tid)
         with self._lock:
             self._expire_locked(time.time())
             if tid_n:
-                record = self._records.get(tag_key(epc_n, tid_n))
-                if record is not None:
-                    return record
+                return self._records.get(tag_key(epc_n, tid_n))
             record = self._records.get(epc_n)
             if record is not None:
                 return record
+            index_key = self._epc_index.get(epc_n)
+            if index_key is not None:
+                return self._records.get(index_key)
             for candidate in self._records.values():
                 if candidate.epc == epc_n:
                     return candidate
             return None
+
+    def get_by_key(self, key: str) -> TagRecord | None:
+        """按精确实体键（`TagRecord.key`）取记录，O(1)（2026-12-08 新增）。
+
+        GUI 每个标签事件都用它做存在性过滤，避免 `get(epc)` 的线性回退
+        在高码率下拖慢 UI 线程（review 第 1 轮修复）。
+        """
+        with self._lock:
+            self._expire_locked(time.time())
+            return self._records.get(key)
 
     def records(self) -> list[TagRecord]:
         """按首次读取时间排序的记录快照（只返回未超时的记录）。"""
@@ -202,7 +225,12 @@ class TagStore:
     def add(self, tag: TagInfo) -> tuple[TagRecord, bool] | None:
         """记录一次上报，返回 (记录, 是否新记录)；EPC 为空时返回 None。
 
-        2026-12-08 修改：TID 非空时按 EPC+TID 去重，TID 为空退回仅 EPC。
+        2026-12-08 修改（review 第 1 轮修复）：用 `_epc_index` 维护 epc→key，
+        保证同一张卡 TID 时有时无时不会拆成两行：
+        - TID 非空且精确复合键存在 → 更新；
+        - TID 非空且精确键不存在、索引指向该 EPC 的「仅 EPC」记录 → 迁移到复合键；
+        - TID 为空 → 用索引找到已有记录更新（无论复合还是仅 EPC），不新建；
+        - 都没有 → 新建。
         写入前先按 TTL 淘汰过期记录，新增后再按 max_records 淘汰最久未读的。
         """
         epc_n = _normalize_epc(tag.epc)
@@ -214,15 +242,38 @@ class TagStore:
         with self._lock:
             self._expire_locked(now)
             self._total_reads += 1
-            record = self._records.get(key)
-            if record is None:
+
+            existing_key: str | None = None
+            if tid_n:
+                if key in self._records:
+                    existing_key = key
+                else:
+                    # 索引指向「仅 EPC」记录时，把旧记录迁移到复合键，避免拆行。
+                    indexed = self._epc_index.get(epc_n)
+                    if indexed is not None and indexed == epc_n:
+                        record = self._records.pop(indexed, None)
+                        if record is not None:
+                            record.key = key
+                            record.tid = tid_n
+                            self._records[key] = record
+                            existing_key = key
+            else:
+                indexed = self._epc_index.get(epc_n)
+                if indexed is not None and indexed in self._records:
+                    existing_key = indexed
+
+            if existing_key is None:
                 # 一次 O(n) 找出最久未读的记录并淘汰，避免每帧排序整表。
+                evicted = False
                 while len(self._records) >= self.max_records:
                     oldest_key = min(
                         self._records,
                         key=lambda k: self._records[k].last_seen,
                     )
                     del self._records[oldest_key]
+                    evicted = True
+                if evicted:
+                    self._rebuild_epc_index_locked()
                 record = TagRecord(
                     epc=epc_n,
                     pc=tag.pc,
@@ -238,8 +289,12 @@ class TagStore:
                     key=key,
                 )
                 self._records[key] = record
+                self._epc_index[epc_n] = key
                 return record, True
 
+            record = self._records[existing_key]
+            # 索引指向最新一次命中的记录，供后续 TID 缺失时复用。
+            self._epc_index[epc_n] = existing_key
             record.count += 1
             record.last_seen = now
             record.rssi = tag.rssi
@@ -259,14 +314,30 @@ class TagStore:
         with self._lock:
             count = len(self._records)
             self._records.clear()
+            self._epc_index.clear()
             self._total_reads = 0
             return count
+
+    def _rebuild_epc_index_locked(self) -> None:
+        """按当前记录重建 epc→key 索引（调用方必须已持锁）。
+
+        仅 EPC 键优先，其次保留先出现的复合键，保证 TID 缺失时能复用记录。
+        """
+        index: dict[str, str] = {}
+        for key, record in self._records.items():
+            current = index.get(record.epc)
+            if current is None or key == record.epc:
+                index[record.epc] = key
+        self._epc_index = index
 
     def _expire_locked(self, now: float) -> None:
         """淘汰 last_seen 超过 TTL 的记录（调用方必须已持锁）。"""
         stale = [key for key, record in self._records.items() if now - record.last_seen > self.ttl]
+        if not stale:
+            return
         for key in stale:
             del self._records[key]
+        self._rebuild_epc_index_locked()
 
 
 # --------------------------------------------------------------------------- #
@@ -308,6 +379,10 @@ class ReaderBackend:
         self._send_lock = threading.RLock()
         self._reading = False
         self._stop_requested = False
+        # 2026-12-08 新增（review 第 1 轮修复）：是否接受标签帧。盘点命令发出前
+        # 就置 True，停止命令发出前置 False；`_reading` 仍只表示「界面处于读取中」。
+        # 这样真实读写器在盘点应答前/交错上报的首批标签不会被误当停止后在途帧丢弃。
+        self._accept_frames = False
         # 2026-12-08 新增：连续 sendSynMsg 无应答的计数，成功一次即清零，供上层判断链路。
         self.send_timeout_count = 0
 
@@ -324,11 +399,14 @@ class ReaderBackend:
     def link_healthy(self) -> bool:
         """链路是否健康（2026-12-08 新增）。
 
-        未连接返回 False；已连接时看 SDK transport 的 keepReceived。
+        未连接返回 False；已连接时同时看 SDK transport 的 keepReceived 与
+        连续发送超时计数（>= SEND_TIMEOUT_LIMIT 视为半死链路，review 第 1 轮修复）。
         取不到 transport 时按 True 处理，避免不同 SDK 版本字段差异造成误报。
         """
         client = self.client
         if client is None:
+            return False
+        if self.send_timeout_count >= SEND_TIMEOUT_LIMIT:
             return False
         transport = _find_transport(client)
         if transport is None:
@@ -389,22 +467,28 @@ class ReaderBackend:
         client.callTcpDisconnect = self._handle_tcp_disconnect
         self.client = client
         self._reading = False
+        self._accept_frames = False
         self._stop_requested = False
 
-    def disconnect(self) -> None:
-        """停止盘点并关闭连接；重复调用无副作用。"""
+    def disconnect(self, timeout: float = 1.5) -> None:
+        """停止盘点并关闭连接；重复调用无副作用。
+
+        2026-12-08 修改（review 第 1 轮修复）：新增可选 timeout，便于退出时
+        用更短的停止应答等待，避免 SIGTERM 被阻塞的 SDK 调用拖过 2 秒。
+        """
         client = self.client
         self.client = None
         self.target = ""
         was_reading = self._reading
         self._reading = False
+        self._accept_frames = False
         self._stop_requested = True
         if client is None:
             return
         if was_reading:
             try:
                 with self._send_lock:
-                    self._send_syn(client, MsgBaseStop(), timeout=1.5)
+                    self._send_syn(client, MsgBaseStop(), timeout=timeout)
             except Exception:
                 pass
         try:
@@ -479,10 +563,20 @@ class ReaderBackend:
                 self._stop_requested = False
             elif self._stop_requested:
                 raise RuntimeError("已请求停止读取")
-            rc = self._send_syn(client, msg, timeout=3.0)
+            # 2026-12-08 修改（review 第 1 轮修复）：盘点命令发出前就接受标签帧，
+            # 防止真实读写器在应答帧之前/交错上报的首批标签被当成在途帧丢弃；
+            # 命令失败再回滚为 False。
+            self._accept_frames = True
+            try:
+                rc = self._send_syn(client, msg, timeout=3.0)
+            except Exception:
+                self._accept_frames = False
+                raise
         if rc is None:
+            self._accept_frames = False
             raise RuntimeError("盘点命令超时，读写器没有应答")
         if rc != 0:
+            self._accept_frames = False
             detail = getattr(msg, "rtMsg", "") or ""
             raise RuntimeError(f"盘点命令失败：rtCode={rc} {detail}".strip())
         # 2026-12-08 新增：只有命令受理成功才开新轮并进入读取状态；
@@ -493,16 +587,19 @@ class ReaderBackend:
         self._reading = True
         return rc
 
-    def stop_inventory(self) -> int | None:
+    def stop_inventory(self, timeout: float = 3.0) -> int | None:
         """下发停止命令，返回读写器应答码（None 表示无应答但本地已按停止处理）。
 
         2026-12-08 起停止不清理去重表：下一次 start_inventory 成功后才开启新轮。
+        2026-12-08 修改（review 第 1 轮修复）：发送停止命令**之前**关闭标签帧
+        接收门控，避免停止应答返回后仍有尾帧进入本轮；新增可选 timeout 便于退出。
         """
         client = self._require_client()
         self._stop_requested = True
+        self._accept_frames = False
         try:
             with self._send_lock:
-                return self._send_syn(client, MsgBaseStop(), timeout=3.0)
+                return self._send_syn(client, MsgBaseStop(), timeout=timeout)
         finally:
             self._reading = False
 
@@ -518,8 +615,9 @@ class ReaderBackend:
         return self.client
 
     def _handle_epc(self, info: LogBaseEpcInfo) -> None:
-        # 2026-12-08 新增：停止后的在途尾帧直接丢弃，不能进入下一轮。
-        if not self._reading:
+        # 2026-12-08 修改（review 第 1 轮修复）：用 `_accept_frames` 门控，
+        # 盘点命令发出前即打开、停止命令发出前即关闭；`_reading` 只表示界面状态。
+        if not self._accept_frames:
             return
         tag = TagInfo.from_sdk(info)
         # 2026-12-08 修改：只有 EPC 为空才丢弃。请求 TID 后，某些卡 TID 访问失败会
@@ -540,6 +638,7 @@ class ReaderBackend:
         self.client = None
         self.target = ""
         self._reading = False
+        self._accept_frames = False
         _notify(self.on_status, "TCP 连接已断开")
         _notify(self.on_link_lost)
 

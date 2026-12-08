@@ -19,7 +19,6 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import epc_simulator  # noqa: E402
-import write_commands  # noqa: E402
 from write_commands import (  # noqa: E402
     ERROR_INVALID_WRITE,
     NOT_IMPLEMENTED_MESSAGE,
@@ -181,7 +180,8 @@ def test_simulator_write_branch() -> None:
     state = {"reading": False, "totalReads": 0, "unique": 0}
     provider = make_status_provider(state)
 
-    # 校验通过：只回 not_implemented（warn），不改状态、不发状态事件
+    # 校验通过：只回结构化 notice（warn + not_implemented + requestId），
+    # 不改状态、不发 status 事件（review 第 1 轮修复）。
     bridge = FakeBridge()
     epc_simulator.handle_command(
         "write",
@@ -197,16 +197,22 @@ def test_simulator_write_branch() -> None:
         state,
         provider,
     )
-    check("合法写命令只回一条提示", len(bridge.notices) == 1, str(bridge.notices))
-    if bridge.notices:
-        level, message = bridge.notices[0]
-        check("合法写命令提示级别为 warn", level == "warn", level)
-        check("合法写命令提示 not_implemented", "not_implemented" in message, message)
-        check("合法写命令提示带 requestId", "sim-1" in message, message)
+    check("合法写命令只回一条事件", len(bridge.events) == 1, str(bridge.events))
+    if bridge.events:
+        event = bridge.events[0]
+        check("合法写命令事件为 notice", event.get("type") == "notice", str(event))
+        check("合法写命令提示级别为 warn", event.get("level") == "warn", str(event))
+        check("合法写命令 code=not_implemented", event.get("code") == "not_implemented", str(event))
+        check("合法写命令回显 requestId", event.get("requestId") == "sim-1", str(event))
+        check("合法写命令提示非空", bool(event.get("message")), str(event))
     check("合法写命令不改变读取状态", state["reading"] is False)
-    check("合法写命令不发布状态事件", bridge.events == [], str(bridge.events))
+    check(
+        "合法写命令不发布 status 事件",
+        not any(e.get("type") == "status" for e in bridge.events),
+        str(bridge.events),
+    )
 
-    # 校验失败：回 invalid_write（error），同样带 requestId
+    # 校验失败：回结构化 notice（error + invalid_write + requestId）
     bridge = FakeBridge()
     epc_simulator.handle_command(
         "write",
@@ -222,14 +228,24 @@ def test_simulator_write_branch() -> None:
         state,
         provider,
     )
-    check("非法写命令只回一条提示", len(bridge.notices) == 1, str(bridge.notices))
-    if bridge.notices:
-        level, message = bridge.notices[0]
-        check("非法写命令提示级别为 error", level == "error", level)
-        check("非法写命令提示 invalid_write", "invalid_write" in message, message)
-        check("非法写命令提示带 requestId", "sim-2" in message, message)
+    check("非法写命令只回一条事件", len(bridge.events) == 1, str(bridge.events))
+    if bridge.events:
+        event = bridge.events[0]
+        check("非法写命令事件为 notice", event.get("type") == "notice", str(event))
+        check("非法写命令提示级别为 error", event.get("level") == "error", str(event))
+        check("非法写命令 code=invalid_write", event.get("code") == "invalid_write", str(event))
+        check("非法写命令回显 requestId", event.get("requestId") == "sim-2", str(event))
+        check(
+            "非法写命令提示含原因",
+            bool(event.get("message")) and "校验失败" in event.get("message", ""),
+            str(event.get("message")),
+        )
     check("非法写命令不改变读取状态", state["reading"] is False)
-    check("非法写命令不发布状态事件", bridge.events == [], str(bridge.events))
+    check(
+        "非法写命令不发布 status 事件",
+        not any(e.get("type") == "status" for e in bridge.events),
+        str(bridge.events),
+    )
 
 
 def test_simulator_existing_commands() -> None:

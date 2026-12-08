@@ -4,9 +4,13 @@
 功能：
     · USB-HID / TCP 两种链路连接读写器
     · 「开始读取 / 停止读取」控制连续盘点
-    · 主机侧按 EPC 去重：同一张卡只占一行，重复读到累加次数并刷新 RSSI
-    · 标签表格、读取统计、运行日志
-    · 把去重后的 EPC 通过 WebSocket 推给网页前端（给「新增企业资源」表单绑定 EPC 用）
+    · 主机侧按轮 + EPC/TID 复合键去重：一次盘点算一轮，轮内 TID 非空按
+      EPC+TID 去重、TID 缺失退回仅按 EPC；同一张卡只占一行，重复读到累加次数
+    · 标签表格（有界，默认最多 4096 行）、读取统计、运行日志
+    · 把按轮去重后的 EPC 通过 WebSocket 推给网页前端（给「新增企业资源」表单绑定 EPC 用）
+
+2026-12-08 修改（review 第 1 轮修复）：轮次语义 + TID 展示 + 表格行上限，
+换轮/手动清空时同步清掉行键索引与序号计数器。
 
 启动：
     uv run python src/reader_gui.py
@@ -60,7 +64,17 @@ from epc_ws_server import (
     EpcWebSocketBridge,
 )
 # 2026-12-08 新增：写命令只做校验与拒绝提示，本版本不下发任何写操作。
-from write_commands import not_implemented_response, parse_write_command
+from write_commands import (
+    ERROR_INVALID_WRITE,
+    not_implemented_response,
+    parse_write_command,
+)
+
+# 2026-12-08 新增（review 第 1 轮修复）：GUI 表格行上限，避免长轮次内界面上
+# 唯一标签无限增长（TagStore 的 TTL/4096 淘汰只作用于 store，不会移除界面行）。
+MAX_TABLE_ROWS = 4096
+# 超过上限时一次淘汰多少最旧行；批量淘汰把 O(n) 的索引重建摊薄。
+TABLE_EVICT_BATCH = 256
 
 COLUMNS = ("序号", "EPC", "读取次数", "天线", "RSSI", "TID", "首次读取", "最近读取")
 
@@ -161,6 +175,7 @@ class MainWindow(QMainWindow):
         ws_host: str = "127.0.0.1",
         ws_port: int = 8765,
         ws_enabled: bool = True,
+        max_rows: int = MAX_TABLE_ROWS,
     ) -> None:
         super().__init__()
         self.backend = ReaderBackend()
@@ -170,6 +185,11 @@ class MainWindow(QMainWindow):
         # 2026-12-08 修改：行键改用 TagRecord.key（EPC+TID 复合键），避免同 EPC
         # 不同 TID 的记录互相覆盖。
         self._row_by_key: dict[str, int] = {}
+        # 2026-12-08 新增（review 第 1 轮修复）：按行序保存 key、序号计数器与行上限，
+        # 供超限时批量淘汰最旧行并重建索引。
+        self._row_keys: list[str] = []
+        self._row_seq = 0
+        self._max_rows = max(1, int(max_rows))
         self._reading = False
         self._started_at = 0.0
         self._busy = 0
@@ -275,14 +295,25 @@ class MainWindow(QMainWindow):
             self._ws_write_rejected(data)
 
     def _ws_write_rejected(self, data: dict) -> None:
-        """写命令：只做校验并回拒绝提示，绝不下发任何写操作（2026-12-08）。"""
+        """写命令：只做校验并回拒绝提示，绝不下发任何写操作（2026-12-08）。
+
+        2026-12-08 修改（review 第 1 轮修复）：校验失败也走结构化 notice，
+        带 code / requestId，前端可据此追溯本次拒绝。
+        """
         request, reason = parse_write_command(data)
+        request_id = str(data.get("requestId", "") or "")
         if request is None:
-            request_id = str(data.get("requestId", "") or "")
-            self._ws_notify(
-                "error",
-                f"写命令校验失败：{reason}（requestId={request_id}）",
-            )
+            message = f"写命令校验失败：{reason}"
+            self._log(f"拒绝写命令 {message}（requestId={request_id or '(空)'}）", level="warn")
+            bridge = self._ws_bridge
+            if bridge is not None:
+                bridge.publish_event(
+                    "notice",
+                    level="error",
+                    message=message,
+                    code=ERROR_INVALID_WRITE,
+                    requestId=request_id,
+                )
             return
         response = dict(not_implemented_response(request))
         self._log(f"拒绝写命令 requestId={response.get('requestId')}：{response.get('message')}")
@@ -547,7 +578,7 @@ class MainWindow(QMainWindow):
         return box
 
     def _build_table_group(self) -> QGroupBox:
-        box = QGroupBox("标签列表（按 EPC 去重）")
+        box = QGroupBox("标签列表（按轮 EPC/TID 去重）")
         layout = QVBoxLayout(box)
         layout.setContentsMargins(10, 14, 10, 10)
 
@@ -844,6 +875,8 @@ class MainWindow(QMainWindow):
         """
         self.table.setRowCount(0)
         self._row_by_key.clear()
+        self._row_keys.clear()
+        self._row_seq = 0
         self._update_stats()
         bridge = self._ws_bridge
         if bridge is not None:
@@ -870,18 +903,24 @@ class MainWindow(QMainWindow):
         # 2026-12-08 新增：换轮后丢弃上一轮的迟到信号，避免污染新轮表格。
         if record.round_id != self.backend.store.round_id:
             return
-        # 清空列表后可能还有在途信号，按 store 现状过滤
-        if self.backend.store.get(record.epc) is None:
+        # 2026-12-08 修改（review 第 1 轮修复）：按精确 key 做 O(1) 存在性过滤，
+        # 不再调用 get(epc) 线性回退，避免高码率下 UI 线程每帧 O(n)。
+        key = record.key or record.epc
+        if self.backend.store.get_by_key(key) is None:
             return
 
         # 2026-12-08 修改：行键用 record.key（EPC+TID），同 EPC 不同 TID 不覆盖。
-        key = record.key or record.epc
         row = self._row_by_key.get(key)
         if row is None:
+            if self.table.rowCount() >= self._max_rows:
+                evict = max(1, min(TABLE_EVICT_BATCH, self._max_rows // 4))
+                self._evict_oldest_rows(evict)
             row = self.table.rowCount()
             self.table.insertRow(row)
+            self._row_keys.append(key)
             self._row_by_key[key] = row
-            self._fill_row(row, record)
+            self._row_seq += 1
+            self._fill_row(row, record, self._row_seq)
             if self.autoscroll_check.isChecked():
                 self.table.scrollToBottom()
         else:
@@ -889,13 +928,25 @@ class MainWindow(QMainWindow):
         self._update_stats()
         self._publish_tag(record)
 
+    def _evict_oldest_rows(self, count: int) -> None:
+        """删除最旧的若干行并重建行键索引（2026-12-08 新增）。
+
+        序号列保留插入时分配的自增序号、不做整体重排（review 允许），
+        这样淘汰成本只与批量大小和索引重建相关，不会每帧重排序号。
+        """
+        count = min(max(1, int(count)), self.table.rowCount())
+        for _ in range(count):
+            self.table.removeRow(0)
+        del self._row_keys[:count]
+        self._row_by_key = {key: index for index, key in enumerate(self._row_keys)}
+
     @staticmethod
     def _time_text(timestamp: float) -> str:
         return time.strftime("%H:%M:%S", time.localtime(timestamp))
 
-    def _fill_row(self, row: int, record: TagRecord) -> None:
+    def _fill_row(self, row: int, record: TagRecord, seq: int) -> None:
         values = [
-            str(row + 1),
+            str(seq),
             record.epc,
             str(record.count),
             str(record.antenna),
@@ -933,6 +984,8 @@ class MainWindow(QMainWindow):
         self.backend.store.clear()
         self.table.setRowCount(0)
         self._row_by_key.clear()
+        self._row_keys.clear()
+        self._row_seq = 0
         self._update_stats()
         self._log("已清空标签列表")
         bridge = self._ws_bridge

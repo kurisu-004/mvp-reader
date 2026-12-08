@@ -139,7 +139,8 @@ class FakeHidDevice:
 
     def __init__(self, *args, **kwargs):
         self.path = None
-        self._out: list[bytes] = []
+        # 2026-12-08 修改（review 第 1 轮修复）：实际存 (report, is_tag) 元组。
+        self._out: list[tuple] = []
         self._lock = threading.Lock()
         self._closed = False
 

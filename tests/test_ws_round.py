@@ -302,6 +302,70 @@ async def scenario_f() -> None:
         bridge.stop()
 
 
+async def scenario_g() -> None:
+    """每客户端已见集合有上限 LRU（review 第 1 轮修复）。"""
+    from websockets.asyncio.client import connect
+
+    bridge = EpcWebSocketBridge(
+        host="127.0.0.1",
+        port=8788,
+        flush_interval=0.1,
+        client_seen_maxsize=2,
+    )
+    bridge.start()
+    try:
+        async with connect(bridge.url) as ws:
+            await collect(ws, 0.6)
+            for epc in ("E200G0001", "E200G0002", "E200G0003"):
+                bridge.publish_tag(tag(epc, tid=""))
+            msgs = await collect(ws, 0.8)
+            received = {m.get("epc") for m in epc_events(msgs)}
+            check("3 个新 key 都收到", received == {"E200G0001", "E200G0002", "E200G0003"}, str(received))
+
+            # seen 上限 2：最旧的 G1 已被 LRU 淘汰，再次出现应重新标 isNew。
+            bridge.publish_tag(tag("E200G0001", tid=""))
+            msgs = await collect(ws, 0.8)
+            epcs = epc_events(msgs)
+            check(
+                "已见集合有界：淘汰后的 key 再次标 isNew",
+                bool(epcs) and epcs[0].get("isNew") is True,
+                str(epcs),
+            )
+    finally:
+        bridge.stop()
+
+
+async def scenario_h() -> None:
+    """队列溢出时保留控制帧、只淘汰 epc（review 第 1 轮修复）。"""
+    from websockets.asyncio.client import connect
+
+    bridge = EpcWebSocketBridge(
+        host="127.0.0.1",
+        port=8789,
+        flush_interval=0.5,
+        pending_maxsize=4,
+    )
+    bridge.start()
+    try:
+        async with connect(bridge.url) as ws:
+            await collect(ws, 0.6)
+            # 先投 clear，再用 epc 洪峰把全局 pending 打满；旧实现会淘汰最旧的
+            # clear，新实现必须保留 clear、只淘汰 epc。
+            bridge.publish_event("clear")
+            for index in range(10):
+                bridge.publish_tag(tag(f"E2CTRL{index:04d}", tid=""))
+            msgs = await collect(ws, 2.0)
+            clears = [m for m in msgs if m.get("type") == "clear"]
+            check("pending 溢出时 clear 控制帧未被淘汰", bool(clears), str([m.get("type") for m in msgs]))
+            check(
+                "溢出时淘汰的是 epc 帧",
+                any(m.get("type") == "epc" for m in msgs),
+                str([m.get("type") for m in msgs]),
+            )
+    finally:
+        bridge.stop()
+
+
 async def main_async() -> None:
     await scenario_a()
     await scenario_b()
@@ -309,6 +373,8 @@ async def main_async() -> None:
     await scenario_d()
     await scenario_e()
     await scenario_f()
+    await scenario_g()
+    await scenario_h()
 
 
 def main() -> int:
