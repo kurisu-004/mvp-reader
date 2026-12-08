@@ -5,4 +5,5 @@ requires-python = ">=3.10.11"
 dependencies = [
     "uhfreaderapi==1.0.4",
     "pyqt6>=6.6",
+    "websockets>=12",
 ]

@@ -6,11 +6,13 @@
     · 「开始读取 / 停止读取」控制连续盘点
     · 主机侧按 EPC 去重：同一张卡只占一行，重复读到累加次数并刷新 RSSI
     · 标签表格、读取统计、运行日志
+    · 把去重后的 EPC 通过 WebSocket 推给网页前端（给「新增企业资源」表单绑定 EPC 用）
 
 启动：
     uv run python src/reader_gui.py
     uv run python src/reader_gui.py --trace          # 终端打印收发报文 hex
     uv run python src/reader_gui.py --tcp 192.168.1.168:8160
+    uv run python src/reader_gui.py --ws-port 8765   # 网页推送（默认已开启）
 
 协议与设备说明见 README.md / python-api/。
 """
@@ -50,6 +52,12 @@ from PyQt6.QtWidgets import (
 )
 
 from reader_backend import ReaderBackend, TagRecord, describe_interface
+from epc_ws_server import (
+    COMMAND_CLEAR,
+    COMMAND_START_READ,
+    COMMAND_STOP_READ,
+    EpcWebSocketBridge,
+)
 
 COLUMNS = ("序号", "EPC", "读取次数", "天线", "RSSI", "TID", "首次读取", "最近读取")
 
@@ -135,13 +143,20 @@ class Bridge(QObject):
     inventory_over = pyqtSignal()
     link_lost = pyqtSignal()
     status = pyqtSignal(str)
+    command = pyqtSignal(str)
 
 
 # --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
 class MainWindow(QMainWindow):
-    def __init__(self, trace: bool = False) -> None:
+    def __init__(
+        self,
+        trace: bool = False,
+        ws_host: str = "127.0.0.1",
+        ws_port: int = 8765,
+        ws_enabled: bool = True,
+    ) -> None:
         super().__init__()
         self.backend = ReaderBackend()
         self.backend.trace = trace
@@ -155,11 +170,14 @@ class MainWindow(QMainWindow):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
 
+        self._ws_bridge: EpcWebSocketBridge | None = None
+
         self._bridge = Bridge(self)
         self._bridge.tag.connect(self._on_tag)
         self._bridge.link_lost.connect(self._on_link_lost)
         self._bridge.inventory_over.connect(self._on_inventory_over)
         self._bridge.status.connect(lambda msg: self._log(msg))
+        self._bridge.command.connect(self._handle_ws_command)
 
         self.backend.on_tag = lambda record, is_new: self._bridge.tag.emit(record, is_new)
         self.backend.on_inventory_over = lambda _over: self._bridge.inventory_over.emit()
@@ -182,6 +200,160 @@ class MainWindow(QMainWindow):
 
         self.trace_check.setChecked(trace)
         QTimer.singleShot(0, self._refresh_devices)
+
+        self._ws_timer = QTimer(self)
+        self._ws_timer.setInterval(1000)
+        self._ws_timer.timeout.connect(self._refresh_ws_status)
+
+        if ws_enabled:
+            self._start_ws_bridge(ws_host, ws_port)
+
+    # ------------------------------------------------------------------ #
+    # 网页推送（WebSocket）
+    # ------------------------------------------------------------------ #
+    def _start_ws_bridge(self, host: str, port: int) -> None:
+        bridge = EpcWebSocketBridge(
+            host=host,
+            port=port,
+            snapshot_provider=self._snapshot_tags,
+            status_provider=self._ws_status_payload,
+            command_handler=self._on_ws_command,
+        )
+        try:
+            bridge.start()
+        except Exception as ex:  # noqa: BLE001 - 推送失败不该拖垮读卡
+            self.ws_status.setText("● 推送未启动")
+            self.ws_status.setStyleSheet("color:#dc2626; font-weight:600;")
+            self._log(f"WebSocket 推送启动失败：{ex}", level="error")
+            return
+        self._ws_bridge = bridge
+        self.ws_status.setText(f"● 推送中 · {bridge.url}")
+        self.ws_status.setStyleSheet("color:#16a34a; font-weight:600;")
+        self._log(f"网页推送已启动：{bridge.url}（前端连这个地址取去重后的 EPC）")
+        self._ws_timer.start()
+        self._refresh_ws_status()
+
+    def _ws_status_payload(self) -> dict:
+        """桌面端当前状态，供前端判断「读取中 / 可编辑」。"""
+        return {
+            "reading": self._reading,
+            "connected": self.backend.connected,
+            "totalReads": self.backend.store.total_reads,
+            "unique": self.backend.store.unique_count,
+        }
+
+    def _on_ws_command(self, action: str, _data: dict) -> None:
+        """处理前端下发的指令。
+
+        这个回调运行在 WebSocket 的事件循环线程，必须切回 UI 线程再操作界面。
+        """
+        self._bridge.command.emit(action)
+
+    def _handle_ws_command(self, action: str) -> None:
+        """在 UI 线程里执行前端下发的指令。"""
+        if action == COMMAND_START_READ:
+            self._ws_start_reading()
+        elif action == COMMAND_STOP_READ:
+            self._ws_stop_reading()
+        elif action == COMMAND_CLEAR:
+            self._clear_tags()
+
+    def _ws_start_reading(self) -> None:
+        """前端点「开始读取」。"""
+        if self._reading:
+            self._ws_notify("info", "已经在读取中")
+            return
+        if not self.backend.connected:
+            self._ws_notify("error", "桌面端未连接读写器，请先在桌面端点「连接」")
+            self._publish_status(reading=False)
+            return
+        antennas = self._selected_antennas()
+        if not antennas:
+            self._ws_notify("error", "桌面端没有勾选天线")
+            return
+        continuous = bool(self.inventory_combo.currentData())
+        self._log(f"网页端请求开始读取（天线 {antennas}）")
+        self._run_async(
+            lambda: self.backend.start_inventory(antennas, continuous),
+            on_ok=lambda _rc: self._reading_started(continuous),
+            on_fail=self._start_failed,
+        )
+
+    def _ws_stop_reading(self) -> None:
+        """前端点「停止读取」。"""
+        if not self._reading:
+            self._ws_notify("info", "当前没有在读取")
+            return
+        self._log("网页端请求停止读取")
+        self._reading = False
+        self._stop_timers()
+        self._sync_ui()
+        self._run_async(
+            self.backend.stop_inventory,
+            on_ok=self._stop_finished,
+            on_fail=self._stop_failed,
+        )
+
+    def _ws_notify(self, level: str, message: str) -> None:
+        """把提示同步给前端。"""
+        bridge = self._ws_bridge
+        if bridge is not None:
+            bridge.notify(level, message)
+
+    def _refresh_ws_status(self) -> None:
+        bridge = self._ws_bridge
+        if bridge is None:
+            return
+        clients = bridge.client_count
+        text = f"● 推送中 · {bridge.url} · {clients} 个客户端"
+        if clients == 0:
+            text += "（等待前端连接）"
+        self.ws_status.setText(text)
+
+    def _snapshot_tags(self) -> list[dict]:
+        """新前端连上时补一份当前标签全量。"""
+        return [
+            {
+                "epc": r.epc,
+                "pc": r.pc,
+                "antenna": r.antenna,
+                "rssi": r.rssi,
+                "tid": r.tid,
+                "count": r.count,
+                "first_seen": r.first_seen,
+                "last_seen": r.last_seen,
+            }
+            for r in self.backend.store.records()
+        ]
+
+    def _publish_tag(self, record: TagRecord) -> None:
+        bridge = self._ws_bridge
+        if bridge is None:
+            return
+        bridge.publish_tag(
+            {
+                "epc": record.epc,
+                "pc": record.pc,
+                "antenna": record.antenna,
+                "rssi": record.rssi,
+                "tid": record.tid,
+                "count": record.count,
+                "first_seen": record.first_seen,
+                "last_seen": record.last_seen,
+            }
+        )
+
+    def _publish_status(self, reading: bool | None = None) -> None:
+        bridge = self._ws_bridge
+        if bridge is None:
+            return
+        bridge.publish_event(
+            "status",
+            reading=self._reading if reading is None else reading,
+            connected=self.backend.connected,
+            totalReads=self.backend.store.total_reads,
+            unique=self.backend.store.unique_count,
+        )
 
     # ------------------------------------------------------------------ #
     # 界面搭建
@@ -230,6 +402,8 @@ class MainWindow(QMainWindow):
         self.conn_status.setStyleSheet("color:#6b7280; font-weight:600;")
         self.reader_serial = QLabel("")
         self.reader_serial.setStyleSheet("color:#6b7280;")
+        self.ws_status = QLabel("● 推送未启动")
+        self.ws_status.setStyleSheet("color:#6b7280; font-weight:600;")
 
         grid.addWidget(QLabel("链路"), 0, 0)
         grid.addWidget(self.link_combo, 0, 1)
@@ -238,6 +412,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.disconnect_btn, 0, 6)
         grid.addWidget(self.conn_status, 1, 0, 1, 3)
         grid.addWidget(self.reader_serial, 1, 3, 1, 4)
+        grid.addWidget(self.ws_status, 2, 0, 1, 7)
         grid.setColumnStretch(2, 1)
         grid.setColumnStretch(3, 1)
         return box
@@ -461,6 +636,7 @@ class MainWindow(QMainWindow):
         self._log(f"已连接：{target}")
         self.statusBar().showMessage(f"已连接：{target}", 6000)
         self._sync_ui()
+        self._publish_status()
         self._run_async(
             self.backend.reader_info,
             on_ok=self._info_loaded,
@@ -473,6 +649,7 @@ class MainWindow(QMainWindow):
         self.conn_status.setStyleSheet("color:#dc2626; font-weight:600;")
         self._log(message, level="error")
         self.statusBar().showMessage("连接失败", 8000)
+        self._publish_status()
 
     def _info_loaded(self, info: dict) -> None:
         if not self.backend.connected:
@@ -504,6 +681,7 @@ class MainWindow(QMainWindow):
         self._log("已断开")
         self.statusBar().showMessage("已断开", 5000)
         self._sync_ui()
+        self._publish_status(reading=False)
 
     def _on_link_lost(self) -> None:
         self._reading = False
@@ -513,6 +691,8 @@ class MainWindow(QMainWindow):
         self.reader_serial.setText("")
         self._log("读写器连接意外断开", level="error")
         self._sync_ui()
+        self._publish_status(reading=False)
+        self._ws_notify("error", "读写器连接已断开")
 
     # ------------------------------------------------------------------ #
     # 读取
@@ -551,6 +731,7 @@ class MainWindow(QMainWindow):
         self._log(f"正在读取（{mode_text}）。点击「停止读取」结束。")
         self.statusBar().showMessage("正在读取 EPC…")
         self._sync_ui()
+        self._publish_status(reading=True)
 
     def _start_failed(self, message: str) -> None:
         self._reading = False
@@ -558,6 +739,8 @@ class MainWindow(QMainWindow):
         self._log(message, level="error")
         self.statusBar().showMessage("启动盘点失败", 8000)
         self._sync_ui()
+        self._publish_status(reading=False)
+        self._ws_notify("error", message)
 
     def _stop_reading(self) -> None:
         if not self.backend.connected or not self._reading:
@@ -579,9 +762,12 @@ class MainWindow(QMainWindow):
         else:
             self._log(f"已停止读取（rtCode={rc}）")
         self.statusBar().showMessage("已停止读取", 5000)
+        self._publish_status(reading=False)
 
     def _stop_failed(self, message: str) -> None:
         self._log(f"停止命令失败：{message}（已按本地停止处理）", level="error")
+        self._publish_status(reading=False)
+        self._ws_notify("error", message)
 
     def _reissue_single(self) -> None:
         if not self._reading or self._reissuing:
@@ -638,6 +824,7 @@ class MainWindow(QMainWindow):
         else:
             self._update_row(row, record)
         self._update_stats()
+        self._publish_tag(record)
 
     @staticmethod
     def _time_text(timestamp: float) -> str:
@@ -685,6 +872,9 @@ class MainWindow(QMainWindow):
         self._row_by_epc.clear()
         self._update_stats()
         self._log("已清空标签列表")
+        bridge = self._ws_bridge
+        if bridge is not None:
+            bridge.publish_event("clear")
 
     def _table_menu(self, pos) -> None:
         item = self.table.itemAt(pos)
@@ -746,6 +936,10 @@ class MainWindow(QMainWindow):
             self.backend.disconnect()
         except Exception:
             pass
+        bridge = self._ws_bridge
+        if bridge is not None:
+            bridge.stop()
+            self._ws_bridge = None
         event.accept()
 
 
@@ -754,13 +948,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="UHF 读写器 EPC 读取工具（PyQt6）")
     parser.add_argument("--trace", action="store_true", help="打印收发报文 hex 到终端")
     parser.add_argument("--tcp", help="启动时填好 TCP 地址，形如 192.168.1.168:8160")
+    parser.add_argument(
+        "--ws-host",
+        default="127.0.0.1",
+        help="WebSocket 推送监听地址；局域网内其它机器访问用 0.0.0.0（默认 127.0.0.1）",
+    )
+    parser.add_argument("--ws-port", type=int, default=8765, help="WebSocket 推送端口（默认 8765）")
+    parser.add_argument("--no-ws", action="store_true", help="不启动网页推送")
     args, qt_args = parser.parse_known_args(argv)
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("UHF EPC Reader")
     app.setApplicationDisplayName("UHF 读写器 · EPC 读取工具")
 
-    window = MainWindow(trace=args.trace)
+    window = MainWindow(
+        trace=args.trace,
+        ws_host=args.ws_host,
+        ws_port=args.ws_port,
+        ws_enabled=not args.no_ws,
+    )
     if args.tcp:
         host, _, port = args.tcp.partition(":")
         window.link_combo.setCurrentIndex(1)

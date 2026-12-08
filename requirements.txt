@@ -16,3 +16,7 @@ setuptools==84.2.1
     # via hidapi
 uhfreaderapi==1.0.4
     # via mvp-reader
+websockets==16.1.1 ; python_full_version < '3.11'
+    # via mvp-reader
+websockets==17.4 ; python_full_version >= '3.11'
+    # via mvp-reader

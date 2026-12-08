@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>企业资源 EPC 绑定 · 验证页</title>
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" id="connDot"></span>
+    <h1>企业资源 EPC 绑定</h1>
+    <span class="conn-text" id="connText">连接中…</span>
+  </div>
+  <div class="topbar-right">
+    <span class="read-state" id="readState">● 未读取</span>
+    <button class="btn start" id="btnStart">开始读取</button>
+    <button class="btn stop" id="btnStop" disabled>停止读取</button>
+    <span class="ws-url" id="wsUrl">ws://</span>
+    <button class="btn ghost" id="btnReconnect">重连</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- 左：实时 EPC 列表 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>实时 EPC（已去重）</h2>
+      <div class="head-tools">
+        <span class="badge" id="tagCount">0 张</span>
+        <button class="btn link" id="btnClearList">清空列表</button>
+      </div>
+    </div>
+
+    <label class="switch">
+      <input type="checkbox" id="autoFill" checked />
+      <span>新 EPC 自动填入表单</span>
+    </label>
+
+    <div class="table-wrap">
+      <table class="epc-table">
+        <thead>
+          <tr>
+            <th>EPC</th>
+            <th class="num">次数</th>
+            <th class="num">RSSI</th>
+            <th class="num">天线</th>
+            <th>最近读取</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="epcBody">
+          <tr class="empty-row"><td colspan="6">等待读写器上报…</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="log" id="eventLog"></div>
+  </section>
+
+  <!-- 右：新增企业资源表单 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>新增企业资源</h2>
+      <span class="hint" id="formHint">停止读取后可填写绑定内容</span>
+    </div>
+
+    <form id="resForm" autocomplete="off" class="locked">
+      <label class="field">
+        <span>资源名称 <i>*</i></span>
+        <input type="text" id="fName" name="name" placeholder="例如：叉车电池组" required />
+      </label>
+
+      <label class="field">
+        <span>资源编号</span>
+        <input type="text" id="fCode" name="code" placeholder="例如：EQ-2026-0001" />
+      </label>
+
+      <div class="field-row">
+        <label class="field">
+          <span>存放位置</span>
+          <input type="text" id="fLocation" name="location" placeholder="例如：A 区 3 排" />
+        </label>
+        <label class="field narrow">
+          <span>数量</span>
+          <input type="number" id="fQty" name="qty" value="1" min="1" />
+        </label>
+      </div>
+
+      <label class="field">
+        <span>绑定 EPC <i>*</i></span>
+        <div class="epc-input">
+          <input type="text" id="fEpc" name="epc" placeholder="等待扫码，或手动输入" required />
+          <button type="button" class="btn ghost small" id="btnClearEpc">清除</button>
+        </div>
+        <small class="field-hint" id="epcHint">还没有绑定 EPC</small>
+      </label>
+
+      <div class="actions">
+        <button type="submit" class="btn primary" id="btnSubmit">保存资源</button>
+        <button type="reset" class="btn ghost" id="btnReset">重置</button>
+      </div>
+    </form>
+
+    <div class="panel-head saved-head">
+      <h2>已保存</h2>
+      <span class="badge" id="savedCount">0 条</span>
+    </div>
+    <table class="res-table">
+      <thead>
+        <tr><th>名称</th><th>编号</th><th>位置</th><th>EPC</th><th></th></tr>
+      </thead>
+      <tbody id="resBody">
+        <tr class="empty-row"><td colspan="5">还没有保存的资源</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<script src="./app.js"></script>
+</body>
+</html>
