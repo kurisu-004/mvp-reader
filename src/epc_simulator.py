@@ -24,10 +24,16 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from epc_ws_server import EpcWebSocketBridge  # noqa: E402
+from write_commands import (  # noqa: E402
+    ERROR_INVALID_WRITE,
+    not_implemented_response,
+    parse_write_command,
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -117,6 +123,58 @@ def simulate(bridge: EpcWebSocketBridge, interval: float = 1.2, state: dict | No
         time.sleep(interval)
 
 
+def _handle_write(payload: dict, bridge: EpcWebSocketBridge) -> None:
+    """写命令只做校验并明确拒绝，绝不向任何设备下发写操作。
+
+    2026-12-08 新增（R7）：校验失败 notify error（invalid_write），
+    校验通过 notify warn（not_implemented）；两条消息都带 requestId，
+    便于前端把结果与请求关联起来。
+    """
+    raw = payload if isinstance(payload, dict) else {}
+    request, reason = parse_write_command(raw)
+    raw_request_id = raw.get("requestId", raw.get("request_id", ""))
+    request_id = str(raw_request_id).strip() if raw_request_id is not None else ""
+    if request is None:
+        bridge.notify(
+            "error",
+            f"写命令校验失败（{ERROR_INVALID_WRITE}）：{reason}"
+            f"（requestId={request_id or '(空)'}）",
+        )
+        return
+    response = not_implemented_response(request)
+    bridge.notify(
+        "warn",
+        f"{response['message']}（code=not_implemented，requestId={request.request_id}）",
+    )
+
+
+def handle_command(
+    action: str,
+    data: dict,
+    bridge: EpcWebSocketBridge,
+    state: dict,
+    status_provider: Callable[[], dict],
+) -> None:
+    """执行前端下发的指令（模拟器没有真实硬件，只切状态）。
+
+    2026-12-08 修改：从 main() 内联回调抽到模块级，便于测试直接调用；
+    新增 write 分支，只做参数校验并回 not_implemented。
+    start_read / stop_read / clear 的行为保持不变。
+    """
+    if action == "start_read":
+        state["reading"] = True
+        bridge.publish_event("status", **status_provider())
+        bridge.notify("info", "已开始读取（模拟）")
+    elif action == "stop_read":
+        state["reading"] = False
+        bridge.publish_event("status", **status_provider())
+        bridge.notify("info", "已停止读取（模拟）")
+    elif action == "clear":
+        bridge.publish_event("clear")
+    elif action == "write":
+        _handle_write(data, bridge)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="EPC 网页推送演示（无需读写器硬件）")
     parser.add_argument("--host", default="127.0.0.1", help="WebSocket 监听地址（默认 127.0.0.1）")
@@ -140,17 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         }
 
     def on_command(action: str, _data: dict) -> None:
-        """执行前端下发的指令（模拟器没有真实硬件，只切状态）。"""
-        if action == "start_read":
-            state["reading"] = True
-            bridge.publish_event("status", **status_payload())
-            bridge.notify("info", "已开始读取（模拟）")
-        elif action == "stop_read":
-            state["reading"] = False
-            bridge.publish_event("status", **status_payload())
-            bridge.notify("info", "已停止读取（模拟）")
-        elif action == "clear":
-            bridge.publish_event("clear")
+        """交给模块级 handle_command；write 分支只校验并拒绝。"""
+        handle_command(action, _data, bridge, state, status_payload)
 
     bridge = EpcWebSocketBridge(
         host=args.host,

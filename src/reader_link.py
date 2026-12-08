@@ -53,6 +53,82 @@ def list_interfaces(vid: int = VID, pid: int = PID) -> list[dict]:
     return list(hid.enumerate(vid, pid))
 
 
+def _as_text(value: object) -> str:
+    """把 HID 枚举字段规范成字符串：bytes 解码，缺失规范为空串。
+
+    2026-12-08 新增：hid.enumerate 在不同平台/版本下可能返回 str 或 bytes，
+    统一解码后再参与身份比较，避免同一设备因编码形式不同而匹配失败。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _as_int(value: object, default: int = -1) -> int:
+    """把 HID 枚举字段规范成整数，无法转换时用 default（默认 -1）。
+
+    2026-12-08 新增：缺失或异常字段不抛异常，统一退化为 -1，
+    保证 device_identity() 永远返回可比对的三元组。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def device_identity(dev: dict) -> tuple:
+    """返回设备在拔插前后保持稳定的身份 (serial_number, usage_page, interface_number)。
+
+    2026-12-08 新增（R4）。macOS 上 HID 的 path 形如 b'DevSrvsID:...'，
+    设备拔插后会变化，不能作为持久身份；厂商序列号、usage_page 与
+    接口号在同一台设备的生命周期内保持稳定。
+    bytes 字段统一解码为 str，缺失字段规范为 "" / -1。
+    """
+    return (
+        _as_text(dev.get("serial_number")),
+        _as_int(dev.get("usage_page")),
+        _as_int(dev.get("interface_number")),
+    )
+
+
+def find_device(devices: list[dict], identity: tuple) -> dict | None:
+    """按稳定身份在枚举结果里重新定位设备，忽略 path。
+
+    2026-12-08 新增（R4）：热插拔后接口列表会重新枚举、path 已变化，
+    调用方保存 device_identity() 的结果即可用本函数找回同一台设备；
+    身份不是三元组或没有匹配项时返回 None。
+    """
+    try:
+        serial, usage_page, interface_number = identity
+    except (TypeError, ValueError):
+        return None
+    target = (_as_text(serial), _as_int(usage_page), _as_int(interface_number))
+    for dev in devices:
+        if device_identity(dev) == target:
+            return dev
+    return None
+
+
+def select_data_interface(devices: list[dict]) -> dict | None:
+    """确定性地选出厂商数据接口（usage_page == 0xFF00）。
+
+    2026-12-08 新增（R4）：同一台设备可能枚举出多个 0xFF00 接口，
+    按 (serial_number, interface_number) 字典序取第一个，避免枚举顺序
+    随系统或拔插变化导致每次连到不同接口。没有候选时返回 None。
+    """
+    candidates = [
+        dev for dev in devices if _as_int(dev.get("usage_page")) == VENDOR_USAGE_PAGE
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda dev: (device_identity(dev)[0], device_identity(dev)[2]),
+    )
+
+
 def pick_data_interface(devices: list[dict]) -> dict | None:
     """挑出厂商数据接口（usage page == 0xFF00）。
 
@@ -63,6 +139,10 @@ def pick_data_interface(devices: list[dict]) -> dict | None:
     SDK 自带的 getUsbHidPathList() 靠 path 字符串里含不含 "kbd" 来排除键盘接口，
     那套判断只对 Windows 有效：macOS 的 path 形如 b'DevSrvsID:4295056066'，不含 "kbd"，
     两个接口都会被返回，直接取 [0] 有一半概率连到键盘模拟接口上。
+
+    2026-12-08 说明：保留「返回枚举顺序里第一个 0xFF00」的旧行为，
+    GUI 与命令行脚本都依赖它；多个候选时按稳定身份确定性选择的版本见
+    select_data_interface()。
     """
     for dev in devices:
         if dev.get("usage_page") == VENDOR_USAGE_PAGE:
