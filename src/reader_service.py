@@ -67,7 +67,9 @@ CONTROL_QUEUE_MAXSIZE = 256
 # 0.2 秒内就能感知，而不必等满 poll_interval。
 POLL_WAIT_CAP = 0.2
 # 2026-12-08 新增：退出时等待断连接线程的上限，配合 SIGTERM 2 秒要求。
-SHUTDOWN_JOIN_TIMEOUT = 1.5
+# 2026-12-08 修改（review 第 2 轮修复）：join 收紧到 1.2 秒，桥 stop 再等 0.5 秒，
+# 最坏退出 ~1.7 秒，给 2 秒目标留出余量。
+SHUTDOWN_JOIN_TIMEOUT = 1.2
 
 DEFAULT_TCP_PORT = 8160
 
@@ -108,7 +110,10 @@ class ReaderService:
         self._commands: queue.Queue[tuple[str, dict]] = queue.Queue(
             maxsize=CONTROL_QUEUE_MAXSIZE
         )
-        self._stop_event = threading.Event()
+        # 2026-12-08 修改（review 第 2 轮修复）：停止标志改为普通 bool。
+        # 信号 handler 只做原子赋值，不触碰 Event/Condition/锁，彻底消除
+        # 「信号打断主线程持锁代码」的理论死锁窗口。
+        self._stop_requested = False
         # 2026-12-08 新增：可注入时钟，测试退避序列时无需真的等 30 秒。
         self._clock = time.monotonic
         self._backoff_delays = tuple(float(d) for d in self.config.backoff_delays)
@@ -205,16 +210,18 @@ class ReaderService:
     # 生命周期
     # ------------------------------------------------------------------ #
     def request_stop(self) -> None:
-        """信号处理函数专用：只置停止事件。
+        """信号处理函数专用：只置普通 bool 停止标志。
 
         2026-12-08 修改（review 第 1 轮修复）：handler 不再调用 stop()、也不向
         队列 put，避免在信号打断主线程时触碰任何锁，杜绝死锁风险。
+        2026-12-08 修改（review 第 2 轮修复）：改用 plain bool，连 Event 的
+        内部锁也不触碰。
         """
-        self._stop_event.set()
+        self._stop_requested = True
 
     def stop(self) -> None:
-        """请求退出；可从普通线程调用（置事件并投递唤醒哨兵）。"""
-        self._stop_event.set()
+        """请求退出；可从普通线程调用（置标志并投递唤醒哨兵）。"""
+        self._stop_requested = True
         try:
             self._commands.put_nowait((_WAKE, {}))
         except queue.Full:
@@ -226,13 +233,13 @@ class ReaderService:
         try:
             self.bridge.start()
             LOGGER.info("服务已启动，WebSocket：%s", self.bridge.url)
-            while not self._stop_event.is_set():
+            while not self._stop_requested:
                 now = self._clock()
                 wait = self._next_poll_at - now
                 if wait < 0:
                     wait = 0.0
                 # 2026-12-08 修改（review 第 1 轮修复）：最长阻塞 0.2 秒，
-                # 收到 SIGTERM（只置 event）后也能很快退出 queue.get。
+                # 收到 SIGTERM（只置标志）后也能很快退出 queue.get。
                 cap = max(0.01, min(float(self.config.poll_interval), POLL_WAIT_CAP))
                 wait = min(wait, cap)
                 try:
@@ -244,7 +251,7 @@ class ReaderService:
                         self._handle_command(action, data)
                     self._drain_commands()
 
-                if self._stop_event.is_set():
+                if self._stop_requested:
                     break
                 now = self._clock()
                 if now >= self._next_poll_at:
@@ -269,6 +276,8 @@ class ReaderService:
         2026-12-08 修改（review 第 1 轮修复）：把可能阻塞的 stop_inventory /
         disconnect 放到独立 daemon 线程并最多 join 1.5 秒，避免 SDK 卡顿把
         SIGTERM 后的退出时间拖过 2 秒。
+        2026-12-08 修改（review 第 2 轮修复）：join 降到 1.2 秒、bridge.stop 限时
+        0.5 秒，最坏约 1.7 秒退出，给 2 秒目标留出机器噪声余量。
         """
 
         def _close_backend() -> None:
@@ -287,7 +296,7 @@ class ReaderService:
         closer.join(SHUTDOWN_JOIN_TIMEOUT)
         self._serial = ""
         try:
-            self.bridge.stop()
+            self.bridge.stop(timeout=0.5)
         except Exception:
             pass
         LOGGER.info("服务已停止")
@@ -296,6 +305,10 @@ class ReaderService:
     # 指令执行（主循环线程）
     # ------------------------------------------------------------------ #
     def _handle_command(self, action: str, data: dict) -> None:
+        # 2026-12-08 新增（review 第 2 轮修复）：已收到停止请求时不再下发任何
+        # 阻塞 SDK 调用，缩短退出路径。
+        if self._stop_requested:
+            return
         if action == _LINK_LOST:
             self._handle_link_lost(data)
             return
@@ -317,26 +330,32 @@ class ReaderService:
 
         2026-12-08 修改（review 第 1 轮修复）：读取中重复收到 start_read 只提示
         「已经在读取中」，不重开轮、不清表，与 GUI 语义一致。
+        2026-12-08 修改（review 第 2 轮修复）：同时检查后端「启动中」状态，
+        并给盘点命令 1.0 秒超时，避免退出路径被 SDK 阻塞。
         """
-        if self.backend.is_reading:
-            self.bridge.notify("info", "已经在读取中")
+        if self._stop_requested:
+            return
+        if self.backend.is_reading or self.backend.is_starting:
+            self.bridge.notify("info", "已经在读取中" if self.backend.is_reading else "正在启动，请稍候")
             return
         if not self.backend.connected:
             self.bridge.notify("error", "未连接读写器，请等待自动连接后再开始读取")
             return
         try:
-            self.backend.start_inventory([], continuous=True)
+            self.backend.start_inventory([], continuous=True, timeout=1.0)
             LOGGER.info("开始盘点（全天线）")
         except Exception as ex:  # noqa: BLE001 - 指令失败要回给前端
             self.bridge.notify("error", f"开始盘点失败：{ex}")
             LOGGER.warning("开始盘点失败：%s", ex)
 
     def _stop_reading(self) -> None:
+        if self._stop_requested:
+            return
         if not self.backend.connected:
             self.bridge.notify("error", "未连接读写器，无法停止盘点")
             return
         try:
-            self.backend.stop_inventory()
+            self.backend.stop_inventory(timeout=0.8)
             LOGGER.info("停止盘点")
         except Exception as ex:  # noqa: BLE001
             self.bridge.notify("error", f"停止盘点失败：{ex}")
@@ -378,6 +397,8 @@ class ReaderService:
     # ------------------------------------------------------------------ #
     def _poll(self) -> None:
         """一次周期检查：按配置走 TCP 或 HID 自动发现。"""
+        if self._stop_requested:
+            return
         try:
             if self.config.tcp is not None:
                 self._poll_tcp()
@@ -443,8 +464,11 @@ class ReaderService:
         return self.backend.connect_tcp(host, port)
 
     def _refresh_reader_info(self) -> None:
+        if self._stop_requested:
+            return
         try:
-            info = self.backend.reader_info()
+            # 2026-12-08 修改（review 第 2 轮修复）：查询设备信息用 1.0 秒超时。
+            info = self.backend.reader_info(timeout=1.0)
         except Exception:  # noqa: BLE001
             self._serial = ""
             return
@@ -461,7 +485,8 @@ class ReaderService:
         if generation is not None and generation != self._connection_generation:
             LOGGER.debug("忽略旧连接代次的断线事件：%s", generation)
             return
-        self.backend.disconnect()
+        # 2026-12-08 修改（review 第 2 轮修复）：断连接用 0.8 秒超时。
+        self.backend.disconnect(timeout=0.8)
         self._reset_connection_state()
         if self.config.tcp is not None and self._backoff_delays:
             # 先等第一个退避时长，再尝试重连。
@@ -476,7 +501,8 @@ class ReaderService:
         self._current_identity = None
 
     def _mark_disconnected(self, message: str) -> None:
-        self.backend.disconnect()
+        # 2026-12-08 修改（review 第 2 轮修复）：断连接用 0.8 秒超时。
+        self.backend.disconnect(timeout=0.8)
         self._reset_connection_state()
         LOGGER.warning(message)
         self.bridge.notify("warn", message)

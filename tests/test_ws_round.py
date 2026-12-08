@@ -250,7 +250,18 @@ async def scenario_e() -> None:
             epcs = epc_events(msgs)
             epc_values = [m.get("epc") for m in epcs]
             check("慢客户端仍收到后续消息", marker in epc_values, str(epc_values[-5:]))
-            check("溢出时丢弃最旧消息", burst[0] not in epc_values, f"burst[0]={burst[0]}")
+            # 2026-12-08 修改（review 第 2 轮修复）：队列满时 O(1) 丢弃新标签，
+            # 已入队的最旧标签优先送达。
+            check(
+                "队列满时保留已入队的旧标签",
+                burst[0] in epc_values,
+                f"burst[0]={burst[0]}",
+            )
+            check(
+                "溢出的新标签被丢弃（不 drain+refill）",
+                burst[-1] not in epc_values,
+                f"burst[-1]={burst[-1]}",
+            )
             burst_received = {e for e in epc_values if e.startswith("E2000000E")}
             check(
                 "客户端队列有界（未超过上限）",
@@ -336,7 +347,7 @@ async def scenario_g() -> None:
 
 
 async def scenario_h() -> None:
-    """队列溢出时保留控制帧、只淘汰 epc（review 第 1 轮修复）。"""
+    """队列溢出时保留控制帧、只丢弃新标签（review 第 1/2 轮修复）。"""
     from websockets.asyncio.client import connect
 
     bridge = EpcWebSocketBridge(
@@ -349,21 +360,122 @@ async def scenario_h() -> None:
     try:
         async with connect(bridge.url) as ws:
             await collect(ws, 0.6)
-            # 先投 clear，再用 epc 洪峰把全局 pending 打满；旧实现会淘汰最旧的
-            # clear，新实现必须保留 clear、只淘汰 epc。
+            # 先投 clear + notice，再用 5000 条 epc 洪峰打满全局 pending；
+            # 控制帧走独立队列，标签帧满时 O(1) 丢弃新帧。
             bridge.publish_event("clear")
-            for index in range(10):
+            bridge.publish_event("notice", level="warn", message="洪峰提示")
+            for index in range(5000):
                 bridge.publish_tag(tag(f"E2CTRL{index:04d}", tid=""))
-            msgs = await collect(ws, 2.0)
+            msgs = await collect(ws, 2.5)
             clears = [m for m in msgs if m.get("type") == "clear"]
-            check("pending 溢出时 clear 控制帧未被淘汰", bool(clears), str([m.get("type") for m in msgs]))
+            notices = [m for m in msgs if m.get("type") == "notice"]
+            check("pending 溢出时 clear 控制帧未丢失", bool(clears), str([m.get("type") for m in msgs]))
+            check("pending 溢出时 notice 控制帧未丢失", bool(notices), str(notices[-1:]))
             check(
-                "溢出时淘汰的是 epc 帧",
+                "5000 条洪峰只丢弃标签帧",
+                bridge.dropped_epc_count > 0,
+                str(bridge.dropped_epc_count),
+            )
+            check(
+                "标签队列仍遵守上限",
+                0 <= bridge.pending_qsize <= bridge.pending_maxsize,
+                f"qsize={bridge.pending_qsize} max={bridge.pending_maxsize}",
+            )
+            check(
+                "溢出时仍有部分标签送达",
                 any(m.get("type") == "epc" for m in msgs),
                 str([m.get("type") for m in msgs]),
             )
     finally:
         bridge.stop()
+
+
+async def scenario_i() -> None:
+    """同一 EPC 先无 TID、后有 TID：WS 端不拆 key、不重复 isNew（review 第 2 轮）。"""
+    from websockets.asyncio.client import connect
+
+    bridge = EpcWebSocketBridge(host="127.0.0.1", port=8788, flush_interval=0.1)
+    bridge.start()
+    try:
+        async with connect(bridge.url) as ws:
+            await collect(ws, 0.6)
+            epc = "E20034120123MIX001"
+            tid = "E28068940000000000000MIX"
+            bridge.publish_tag(tag(epc, tid=""))
+            msgs = await collect(ws, 0.8)
+            epcs = epc_events(msgs)
+            check("混合 TID：首条无 TID 事件收到", len(epcs) == 1, str(len(epcs)))
+            if epcs:
+                check("混合 TID：首条标 isNew", epcs[0].get("isNew") is True, str(epcs[0].get("isNew")))
+                check("混合 TID：首条 TID 为空", epcs[0].get("tid") == "", str(epcs[0].get("tid")))
+
+            bridge.publish_tag(tag(epc, tid=tid))
+            msgs = await collect(ws, 0.8)
+            epcs = epc_events(msgs)
+            check("混合 TID：TID 补上后收到 1 条", len(epcs) == 1, str(len(epcs)))
+            if epcs:
+                check(
+                    "混合 TID：同 EPC 不再标 isNew",
+                    epcs[0].get("isNew") is False,
+                    str(epcs[0].get("isNew")),
+                )
+                check("混合 TID：事件带更新后的 TID", epcs[0].get("tid") == tid, str(epcs[0].get("tid")))
+
+            # 同一 flush 窗口内先无 TID 后有 TID，应按轮次 + EPC 合并成一条。
+            epc2 = "E20034120123MIX002"
+            bridge.publish_tag(tag(epc2, tid=""))
+            bridge.publish_tag(tag(epc2, tid=tid))
+            msgs = await collect(ws, 0.8)
+            epcs = epc_events(msgs)
+            check("混合 TID：同批合并为一条", len(epcs) == 1, str(len(epcs)))
+            if epcs:
+                check("混合 TID：合并保留最新 TID", epcs[0].get("tid") == tid, str(epcs[0].get("tid")))
+    finally:
+        bridge.stop()
+
+
+async def scenario_j() -> None:
+    """每客户端队列满时，换轮 clear 仍然送达（review 第 2 轮修复）。"""
+    from epc_ws_server import _ClientState
+
+    bridge = EpcWebSocketBridge(host="127.0.0.1", port=8790, flush_interval=0.1)
+    state = _ClientState(queue=asyncio.Queue(maxsize=4), seen_maxsize=16)
+    for index in range(4):
+        bridge._queue_client(state, {"type": "epc", "epc": f"QUEUE{index}"})
+    bridge._queue_client(state, {"type": "epc", "epc": "QUEUE_NEW"})
+    bridge._queue_client(state, {"type": "clear", "reason": "round", "round": 2})
+    items: list[dict] = []
+    while not state.queue.empty():
+        items.append(state.queue.get_nowait())
+    epcs = [item.get("epc") for item in items if item.get("type") == "epc"]
+    check("客户端队列满时丢弃新标签", "QUEUE_NEW" not in epcs, str(epcs))
+    check(
+        "客户端队列满时换轮 clear 仍送达",
+        any(item.get("type") == "clear" and item.get("round") == 2 for item in items),
+        str(items),
+    )
+
+
+async def scenario_k() -> None:
+    """同一桥实例 stop 后可以重新 start，hello clients 计数正确（review 第 2 轮修复）。"""
+    from websockets.asyncio.client import connect
+
+    bridge = EpcWebSocketBridge(host="127.0.0.1", port=8790, flush_interval=0.1)
+    for attempt in (1, 2):
+        bridge.start()
+        try:
+            async with connect(bridge.url) as ws:
+                msgs = await collect(ws, 0.8)
+                hello = next((m for m in msgs if m.get("type") == "hello"), None)
+                check(f"第 {attempt} 次 start 收到 hello", hello is not None, str([m.get("type") for m in msgs]))
+                check(
+                    f"第 {attempt} 次 start hello clients 计数为 1",
+                    bool(hello) and hello.get("clients") == 1,
+                    str(hello),
+                )
+        finally:
+            bridge.stop()
+    check("桥同实例重启后已停止", not bridge.running)
 
 
 async def main_async() -> None:
@@ -375,6 +487,9 @@ async def main_async() -> None:
     await scenario_f()
     await scenario_g()
     await scenario_h()
+    await scenario_i()
+    await scenario_j()
+    await scenario_k()
 
 
 def main() -> int:

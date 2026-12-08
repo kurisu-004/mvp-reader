@@ -7,11 +7,11 @@
 const qs = new URLSearchParams(location.search);
 const WS_URL = qs.get("ws") || `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:8765`;
 
-// 2026-12-08 修改：标签改为按 EPC+TID 去重；内存有界，最多保留 500 张。
-const TAG_KEY_SEP = "\x1f";
+// 2026-12-08 修改（review 第 2 轮修复）：标签一律按 EPC 去重/建行，TID 只作为
+// 可更新字段；同一张卡 TID 时有时无不拆成两行。内存有界，最多保留 500 张。
 const MAX_TAGS = 500;
 
-const tags = new Map();   // key(EPC+TID) -> { epc, tid, round, count, rssi, antenna, lastSeen, isNew }
+const tags = new Map();   // key(EPC) -> { epc, tid, round, count, rssi, antenna, lastSeen, isNew }
 const saved = [];         // 已保存的企业资源
 
 let socket = null;
@@ -206,11 +206,9 @@ function renderControls() {
   el("btnReset").disabled = locked;
 }
 
-/* 2026-12-08 新增：TID 非空时用 EPC+TID 复合键，TID 缺失退回仅 EPC。 */
+/* 2026-12-08 修改（review 第 2 轮修复）：键一律只用 EPC，TID 是行内可更新字段。 */
 function tagKey(t) {
-  const epc = t.epc ?? "";
-  const tid = t.tid ?? "";
-  return tid ? epc + TAG_KEY_SEP + tid : epc;
+  return t.epc ?? "";
 }
 
 function upsert(t, isNew) {
@@ -220,7 +218,8 @@ function upsert(t, isNew) {
   const prev = tags.get(key);
   tags.set(key, {
     epc: t.epc ?? "",
-    tid,
+    // 空 TID 不覆盖已有 TID：同一张卡后到的 TID 会补上/刷新该字段。
+    tid: tid || (prev ? prev.tid : ""),
     round: t.round ?? 0,
     count: t.count ?? (prev ? prev.count : 1),
     rssi: t.rssi ?? (prev ? prev.rssi : 0),
@@ -287,8 +286,8 @@ function render() {
   tagCount.textContent = `${list.length} 张`;
 
   // 表格有更新时不能整表重建：重建会让「填入」按钮在点击前失效，
-  // 所以按复合键维护行节点，只改动变化的单元格。
-  // 2026-12-08 修改：same EPC + 不同 TID 各占一行，行键不再只用 EPC。
+  // 所以按 EPC 维护行节点，只改动变化的单元格。
+  // 2026-12-08 修改（review 第 2 轮修复）：同一 EPC 始终只有一行，TID 变化只更新单元格。
   const seen = new Set();
   const tbody = epcBody;
   tbody.querySelectorAll("tr.empty-row").forEach((row) => row.remove());

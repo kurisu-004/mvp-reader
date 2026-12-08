@@ -44,6 +44,9 @@ STATE = {
     "seen_mids": [],  # 设备收到的每条合法帧的 msgId，测试可断言下发了哪些命令
     "last_inventory_cdata_hex": "",  # 最近一次盘点命令的 cData（十六进制）
     "last_inventory_tid": None,  # 最近一次盘点请求的 (mode, dataLen)；未请求 TID 时为 None
+    # 2026-12-08 新增（review 第 2 轮修复）：True 时先上报一条标签、再回应答，
+    # 用来验证「盘点应答前到达的首批标签进入新轮、不被随后清表误删」。
+    "tag_before_ack": False,
 }
 
 
@@ -202,6 +205,17 @@ class FakeHidDevice:
             STATE["last_inventory_cdata_hex"] = bytes(cdata).hex()
             STATE["last_inventory_tid"] = _parse_inventory_tid(cdata)
             tid = FAKE_TAG["tid"] if STATE["last_inventory_tid"] is not None and STATE["tid_present"] else None
+            # 2026-12-08 新增（review 第 2 轮修复）：可配置「应答前先上报标签」，
+            # 模拟真实读写器在盘点应答帧之前就开始上报首批标签。
+            if STATE.get("tag_before_ack"):
+                out.append(
+                    _frame(
+                        base,
+                        EnumG.BaseLogMid_Epc.value,
+                        _epc_payload(result=STATE["epc_result"], tid=tid),
+                        log=True,
+                    )
+                )
             out.append(_frame(base, msg.msgId, [0x00]))
             for _ in range(max(1, int(STATE["epc_repeat"]))):
                 out.append(

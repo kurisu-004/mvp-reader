@@ -182,10 +182,11 @@ class MainWindow(QMainWindow):
         self.backend.trace = trace
 
         self._devices: list[dict] = []
-        # 2026-12-08 修改：行键改用 TagRecord.key（EPC+TID 复合键），避免同 EPC
-        # 不同 TID 的记录互相覆盖。
+        # 2026-12-08 修改（review 第 2 轮修复）：行键一律按 EPC。
+        # TagStore 内部仍按 EPC+TID 迁移去重，但展示层同一 EPC 只占一行，
+        # TID 只作为可更新字段；这样 TID 从无到有不会拆成两行。
         self._row_by_key: dict[str, int] = {}
-        # 2026-12-08 新增（review 第 1 轮修复）：按行序保存 key、序号计数器与行上限，
+        # 2026-12-08 新增（review 第 1 轮修复）：按行序保存 EPC、序号计数器与行上限，
         # 供超限时批量淘汰最旧行并重建索引。
         self._row_keys: list[str] = []
         self._row_seq = 0
@@ -329,9 +330,17 @@ class MainWindow(QMainWindow):
             )
 
     def _ws_start_reading(self) -> None:
-        """前端点「开始读取」。"""
-        if self._reading:
+        """前端点「开始读取」。
+
+        2026-12-08 修改（review 第 2 轮修复）：`_reading` 要等后台 start 完成
+        才置 True，命令窗口内网页双击会重复下发。这里同时检查后端真实读取
+        状态、后端「启动中」标志与 UI busy 计数，命令窗口内只提示、不重复启动。
+        """
+        if self._reading or self.backend.is_reading:
             self._ws_notify("info", "已经在读取中")
+            return
+        if self._busy > 0 or self.backend.is_starting:
+            self._ws_notify("info", "正在启动，请稍候")
             return
         if not self.backend.connected:
             self._ws_notify("error", "桌面端未连接读写器，请先在桌面端点「连接」")
@@ -774,6 +783,9 @@ class MainWindow(QMainWindow):
         return [n for n, cb in self.antenna_checks if cb.isChecked()]
 
     def _start_reading(self) -> None:
+        if self._busy > 0 or self.backend.is_starting:
+            self._log("正在启动，请稍候", level="warn")
+            return
         if not self.backend.connected:
             self._log("尚未连接读写器", level="warn")
             return
@@ -872,11 +884,23 @@ class MainWindow(QMainWindow):
 
         后端 `begin_round()` 已经清空 TagStore，这里只清界面状态，不能再次
         store.clear()；日志与状态栏用「第 N 轮」文案，避免和手动清空混淆。
+        2026-12-08 修改（review 第 2 轮修复）：开轮信号与首批标签信号可能
+        交错到达；清表后立即按 store 当前记录重建行，避免把先到的标签行清掉。
         """
         self.table.setRowCount(0)
         self._row_by_key.clear()
         self._row_keys.clear()
         self._row_seq = 0
+        current_round = self.backend.store.round_id
+        for record in self.backend.store.records():
+            if record.round_id != current_round:
+                continue
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self._row_keys.append(record.epc)
+            self._row_by_key[record.epc] = row
+            self._row_seq += 1
+            self._fill_row(row, record, self._row_seq)
         self._update_stats()
         bridge = self._ws_bridge
         if bridge is not None:
@@ -909,16 +933,18 @@ class MainWindow(QMainWindow):
         if self.backend.store.get_by_key(key) is None:
             return
 
-        # 2026-12-08 修改：行键用 record.key（EPC+TID），同 EPC 不同 TID 不覆盖。
-        row = self._row_by_key.get(key)
+        # 2026-12-08 修改（review 第 2 轮修复）：行键一律按 EPC，TID 只更新单元格。
+        # 同一张卡 TID 时有时无/迁移键时复用同一行，不会拆成两行。
+        row_key = record.epc
+        row = self._row_by_key.get(row_key)
         if row is None:
             if self.table.rowCount() >= self._max_rows:
                 evict = max(1, min(TABLE_EVICT_BATCH, self._max_rows // 4))
                 self._evict_oldest_rows(evict)
             row = self.table.rowCount()
             self.table.insertRow(row)
-            self._row_keys.append(key)
-            self._row_by_key[key] = row
+            self._row_keys.append(row_key)
+            self._row_by_key[row_key] = row
             self._row_seq += 1
             self._fill_row(row, record, self._row_seq)
             if self.autoscroll_check.isChecked():

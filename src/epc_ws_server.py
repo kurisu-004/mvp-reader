@@ -13,12 +13,15 @@
     每个客户端一个发送队列 → WebSocket 帧
 
 为什么合并：连续盘点时读写器会把同一张卡每秒上报很多次，
-这里按 EPC+TID 合并成一条（带最新计数 / RSSI），避免把前端刷爆。
+这里按「轮次 + EPC」合并成一条（带最新计数 / RSSI / TID），避免把前端刷爆。
+2026-12-08 修改（review 第 2 轮修复）：展示层一律按 EPC 建键/建行，TID 只是
+可更新字段——同一张卡 TID 时有时无时，前端与 isNew 都不会把它当成第二张卡。
 
-内存有界（2026-12-08，review 第 1 轮修复）：
-    · 全局 pending 队列与每客户端队列都有上限；溢出时优先淘汰最旧的
-      `epc` 帧，绝不丢弃 `clear` / `notice` / `pong` 等控制帧；
-    · 每客户端「已见集合」用有上限的 LRU（默认 4096），避免长轮次内无界增长。
+内存有界（2026-12-08，review 第 1 轮修复；第 2 轮改进溢出策略）：
+    · 全局 pending 标签队列有上限，溢出时 O(1) 丢弃**新**标签帧；
+      控制帧走独立的有界队列（256），绝不丢弃 `clear` / `notice` / `pong` 等；
+    · 每客户端队列同样有上限，溢出时丢弃新标签、保留控制帧；
+    · 每客户端「已见集合」用有上限的 LRU（默认 4096，按 EPC），避免长轮次内无界增长。
 
 消息格式（JSON 文本帧）：
 
@@ -56,7 +59,7 @@ import json
 import logging
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -80,7 +83,10 @@ DEFAULT_PENDING_MAXSIZE = 1024
 DEFAULT_CLIENT_MAXSIZE = 256
 # 2026-12-08 新增：每客户端「已见集合」上限，长轮次内按 LRU 淘汰最旧 key。
 DEFAULT_CLIENT_SEEN_MAXSIZE = 4096
-TAG_KEY_SEP = "\x1f"
+# 2026-12-08 新增（review 第 2 轮修复）：控制帧独立队列上限。
+# 控制帧（clear / notice / status / hello / snapshot / pong）与标签帧分开，
+# 标签洪峰不会挤掉换轮 clear；控制帧自身超限时丢最旧并打警告。
+DEFAULT_CONTROL_MAXSIZE = 256
 
 
 def _now() -> float:
@@ -93,19 +99,26 @@ class _ClientState:
 
     isNew 必须按客户端算：全局的「已播报集合」会让后连上的前端
     永远收不到新 EPC，前端的扫码自动填表就失效了。
+    2026-12-08 修改（review 第 2 轮修复）：已见集合只记 EPC，不区分 TID，
+    同一张卡 TID 从无到有不会再次判新、不会重复自动填表。
 
     2026-12-08 新增 `epoch`：该客户端当前所处的轮次。flusher 按队列顺序
     处理事件，低于 epoch 的旧轮标签直接丢弃，高于 epoch 则视为换轮并清空
     `seen`，从根上修掉「先全局清 seen 再回放」导致的误标 isNew。
+
+    2026-12-08 新增 `snapshot_seq`（review 第 2 轮修复）：客户端最近一次
+    snapshot 对应的全局事件序号。手动 clear 若早于该快照，说明快照已经
+    覆盖了清空后的状态，不能再把该客户端的表格清掉。
     """
 
     queue: "asyncio.Queue"
     # 2026-12-08 修改（review 第 1 轮修复）：改为有上限 LRU（OrderedDict），
-    # 长轮次内唯一 key 不会无界增长；淘汰最旧 key 后极晚重复上报可能再次标 isNew，
-    # 这是有界内存换来的可接受代价。
+    # 长轮次内唯一 key（EPC）不会无界增长；淘汰最旧 key 后极晚重复上报可能
+    # 再次标 isNew，这是有界内存换来的可接受代价。
     seen: "OrderedDict[str, None]" = field(default_factory=OrderedDict)
     seen_maxsize: int = DEFAULT_CLIENT_SEEN_MAXSIZE
     epoch: int = 0
+    snapshot_seq: int = 0
 
 
 class EpcWebSocketBridge:
@@ -131,6 +144,7 @@ class EpcWebSocketBridge:
         pending_maxsize: int = DEFAULT_PENDING_MAXSIZE,
         client_maxsize: int = DEFAULT_CLIENT_MAXSIZE,
         client_seen_maxsize: int = DEFAULT_CLIENT_SEEN_MAXSIZE,
+        control_maxsize: int = DEFAULT_CONTROL_MAXSIZE,
     ) -> None:
         self.host = host
         self.port = port
@@ -143,6 +157,8 @@ class EpcWebSocketBridge:
         self.client_maxsize = max(1, int(client_maxsize))
         # 2026-12-08 新增（review 第 1 轮修复）：每客户端已见集合上限。
         self.client_seen_maxsize = max(1, int(client_seen_maxsize))
+        # 2026-12-08 新增（review 第 2 轮修复）：控制帧独立队列上限。
+        self.control_maxsize = max(1, int(control_maxsize))
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -151,12 +167,18 @@ class EpcWebSocketBridge:
         self._error: BaseException | None = None
 
         self._pending: asyncio.Queue | None = None  # 在事件循环线程内创建
+        # 2026-12-08 新增（review 第 2 轮修复）：控制帧队列，flusher 先消费它。
+        self._control_pending: deque[dict] | None = None
         self._clients: dict[object, _ClientState] = {}
         self._client_count = 0
         self._lock = threading.Lock()
         self._stop_event: asyncio.Event | None = None
         # 桥当前轮次：publish_tag 缺 round 时用它补齐；begin_round 更新它。
         self._round = 0
+        # 2026-12-08 新增（review 第 2 轮修复）：全局事件序号。每次入队 +1，
+        # 供手动 clear 与客户端快照比较先后；以及全局标签溢出丢弃计数（测试用）。
+        self._seq = 0
+        self.dropped_epc_count = 0
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -191,6 +213,11 @@ class EpcWebSocketBridge:
             thread.join(timeout)
         self._thread = None
         self._loop = None
+        # 2026-12-08 新增（review 第 2 轮修复）：停止后清空客户端登记，
+        # 保证同一实例重新 start 时 hello 的 clients 计数从 0 开始。
+        with self._lock:
+            self._clients.clear()
+            self._client_count = 0
 
     @property
     def running(self) -> bool:
@@ -211,6 +238,12 @@ class EpcWebSocketBridge:
         """待发送队列当前长度，便于测试断言队列有界。"""
         queue = self._pending
         return queue.qsize() if queue is not None else 0
+
+    @property
+    def control_pending_qsize(self) -> int:
+        """控制帧队列当前长度（2026-12-08，review 第 2 轮修复）。"""
+        control = self._control_pending
+        return len(control) if control is not None else 0
 
     @property
     def url(self) -> str:
@@ -274,48 +307,65 @@ class EpcWebSocketBridge:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
+        # 2026-12-08 新增（review 第 2 轮修复）：入队时分配全局事件序号。
+        # 在调用线程的锁内取号，保证与 snapshot 的先后关系可比较。
+        with self._lock:
+            self._seq += 1
+            payload["_seq"] = self._seq
         try:
             loop.call_soon_threadsafe(self._put_nowait, payload)
         except RuntimeError:
             pass  # 事件循环已关闭
 
     def _put_nowait(self, payload: dict) -> None:
-        """在事件循环线程内投递消息；队列满时只淘汰最旧的 epc 帧。
+        """在事件循环线程内投递消息。
 
-        2026-12-08 修改（review 第 1 轮修复）：控制帧（clear/notice/pong/
-        status/hello/snapshot）不参与淘汰，保证换轮 clear 与写命令拒绝不会被
-        高码率标签帧挤掉；队列里没有 epc 时才退化为淘汰最旧帧并打警告。
+        2026-12-08 修改（review 第 2 轮修复）：
+        · 标签帧走 `_pending`；队列满时 O(1) 直接丢弃**新**标签帧并计数，
+          不再 drain + refill 整个队列；
+        · 控制帧（clear/notice/status/hello/snapshot/pong）走独立的
+          `_control_pending` 有界 deque；满时丢最旧控制帧并警告，标签洪峰
+          永远不会挤掉换轮 clear。flusher 先消费控制队列再消费标签队列，
+          因此 `begin_round` 的 clear 一定先于本轮标签到达前端。
         """
-        queue = self._pending
-        if queue is None:
+        if payload.get("type") == "epc":
+            queue = self._pending
+            if queue is None:
+                return
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                self.dropped_epc_count += 1
             return
-        self._put_priority(queue, payload)
+        control = self._control_pending
+        if control is None:
+            return
+        if len(control) >= self.control_maxsize:
+            control.popleft()
+            LOGGER.warning("控制帧队列已满，丢弃最旧控制帧（上限 %s）", self.control_maxsize)
+        control.append(payload)
 
-    @staticmethod
-    def _put_priority(queue: "asyncio.Queue", payload: dict) -> None:
-        """向有界队列非阻塞投递；溢出时优先保留控制帧。"""
+    def _put_priority(self, queue: "asyncio.Queue", payload: dict) -> None:
+        """向**每客户端**有界队列非阻塞投递（2026-12-08，review 第 2 轮修复）。
+
+        队列满时：标签帧直接丢弃新帧（旧帧优先送达）；控制帧用 O(1)
+        移除队首腾位，保证慢客户端也能收到 clear / notice。
+        """
         try:
             queue.put_nowait(payload)
             return
         except asyncio.QueueFull:
             pass
-        items: list[dict] = []
-        while True:
-            try:
-                items.append(queue.get_nowait())
-            except asyncio.QueueEmpty:
-                break
-        victim = next(
-            (index for index, item in enumerate(items) if item.get("type") == "epc"),
-            None,
-        )
-        if victim is None:
-            LOGGER.warning("发送队列已满且没有 epc 帧可淘汰，退化为丢弃最旧控制帧")
-            victim = 0
-        items.pop(victim)
-        for item in items:
-            queue.put_nowait(item)
-        queue.put_nowait(payload)
+        if payload.get("type") == "epc":
+            return
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            LOGGER.warning("客户端队列已满，控制帧仍未能入队")
 
     # ------------------------------------------------------------------ #
     # 事件循环
@@ -342,6 +392,8 @@ class EpcWebSocketBridge:
         from websockets.asyncio.server import serve
 
         self._pending = asyncio.Queue(maxsize=self.pending_maxsize)
+        # 2026-12-08 新增（review 第 2 轮修复）：控制帧独立队列。
+        self._control_pending = deque()
         async with serve(self._handler, self.host, self.port, ping_interval=20, ping_timeout=20):
             self._ready.set()
             flusher = asyncio.create_task(self._flusher())
@@ -411,12 +463,16 @@ class EpcWebSocketBridge:
         await connection.send(json.dumps(payload, ensure_ascii=False))
 
     def _queue_client(self, state: _ClientState, payload: dict) -> None:
-        """往客户端队列投递一帧；满时只淘汰最旧 epc 帧，绝不阻塞广播。
+        """往客户端队列投递一帧；满时丢弃新标签、保留控制帧。
 
         2026-12-08 新增：慢客户端不能拖垮广播，所以只做非阻塞 put。
         2026-12-08 修改（review 第 1 轮修复）：控制帧优先保留，clear/notice
         不会被标签洪峰挤掉。
+        2026-12-08 修改（review 第 2 轮修复）：溢出改为 O(1)，不再 drain+refill；
+        `_seq` 是服务端内部字段，下发前剥掉。
         """
+        if "_seq" in payload:
+            payload = {key: value for key, value in payload.items() if key != "_seq"}
         self._put_priority(state.queue, payload)
 
     def _queue_snapshot(self, state: _ClientState) -> None:
@@ -424,7 +480,11 @@ class EpcWebSocketBridge:
 
         2026-12-08 修改：每个标签带 tid 与 round，顶层带 round；
         存量标签不算「新」，但要记进该客户端的已见集合与 epoch。
+        2026-12-08 修改（review 第 2 轮修复）：已见集合与 snapshot_seq 只按 EPC
+        记录；snapshot_seq 用于判定手动 clear 是否已被这份快照覆盖。
         """
+        with self._lock:
+            snapshot_seq = self._seq
         tags: list[dict] = []
         if self._snapshot_provider is not None:
             try:
@@ -442,8 +502,8 @@ class EpcWebSocketBridge:
                 tag_round = int(tag.get("round", round_id) or 0)
             except (TypeError, ValueError):
                 tag_round = round_id
-            # 存量标签不算「新」，但要记进该客户端的已见集合
-            self._seen_add(state, self._tag_key(epc, tid))
+            # 存量标签不算「新」，但要记进该客户端的已见集合（按 EPC）
+            self._seen_add(state, self._tag_key(epc))
             items.append(
                 {
                     "type": "epc",
@@ -461,6 +521,7 @@ class EpcWebSocketBridge:
             )
         # snapshot 是当前轮的全量，客户端 epoch 不能落后于当前轮。
         state.epoch = max(state.epoch, round_id)
+        state.snapshot_seq = max(state.snapshot_seq, snapshot_seq)
         self._queue_client(state, {"type": "snapshot", "round": round_id, "tags": items})
 
     def _queue_status(self, state: _ClientState) -> None:
@@ -523,9 +584,13 @@ class EpcWebSocketBridge:
             )
 
     @staticmethod
-    def _tag_key(epc: str, tid: str) -> str:
-        """去重键：TID 非空时用 epc + TID，否则只用 epc（2026-12-08 新增）。"""
-        return epc + TAG_KEY_SEP + tid if tid else epc
+    def _tag_key(epc: str) -> str:
+        """展示/去重键一律按 EPC（2026-12-08 修改，review 第 2 轮修复）。
+
+        同一张卡 TID 从无到有只更新 TID 字段，不会再次判新或拆成两行；
+        物理上同一个 EPC 不会对应两张不同的卡。
+        """
+        return epc
 
     @staticmethod
     def _seen_add(state: _ClientState, key: str) -> None:
@@ -542,13 +607,19 @@ class EpcWebSocketBridge:
         的旧轮 EPC 误标 isNew。现在先按原始顺序构建批次（clear 会切断 EPC
         合并段），每个客户端再顺序消费：clear 清 seen/推进 epoch，低于
         epoch 的旧轮 EPC 丢弃，高于 epoch 则清空 seen 并推进 epoch。
+
+        2026-12-08 修改（review 第 2 轮修复）：先消费控制帧队列、再消费标签
+        队列，保证 `begin_round` 的 clear 一定排在本轮标签之前。
         """
         pending = self._pending
-        if pending is None:
+        control = self._control_pending
+        if pending is None or control is None:
             return
         while True:
             await asyncio.sleep(self._flush_interval)
             raw: list[dict] = []
+            while control:
+                raw.append(control.popleft())
             while not pending.empty():
                 try:
                     raw.append(pending.get_nowait())
@@ -565,14 +636,14 @@ class EpcWebSocketBridge:
                 self._dispatch(state, batch)
 
     def _build_batch(self, raw: list[dict]) -> list[dict]:
-        """把原始队列按顺序整理成批次，合并相邻的同 key EPC。
+        """把原始队列按顺序整理成批次，合并相邻的同轮次 EPC。
 
-        clear / 其它事件会切断合并段，所以 EPC 合并既不会跨 clear，
-        也不会改变事件与 clear 的先后位置。
+        2026-12-08 修改（review 第 2 轮修复）：合并键改为「轮次 + EPC」，
+        TID 作为可更新字段随最新上报刷新；clear 等事件仍会切断合并段。
         """
         batch: list[dict] = []
         segment: list[dict] = []
-        index: dict[tuple[int, str, str], int] = {}
+        index: dict[tuple[int, str], int] = {}
 
         def flush_segment() -> None:
             batch.extend(segment)
@@ -594,15 +665,15 @@ class EpcWebSocketBridge:
             except (TypeError, ValueError):
                 round_id = int(self._round)
             normalized = {**payload, "round": round_id, "tid": tid}
-            key = (round_id, epc, tid)
+            key = (round_id, epc)
             position = index.get(key)
             if position is None:
                 index[key] = len(segment)
                 segment.append(normalized)
             else:
-                # 同一 key 的重复上报：保留最新状态（计数取最新值）
+                # 同一轮同一 EPC 的重复上报：保留最新状态（TID/计数等取最新）。
                 previous = segment[position]
-                for field_name in ("count", "rssi", "antenna", "lastSeen"):
+                for field_name in ("tid", "pc", "count", "rssi", "antenna", "lastSeen"):
                     if field_name in normalized:
                         previous[field_name] = normalized[field_name]
         flush_segment()
@@ -617,6 +688,10 @@ class EpcWebSocketBridge:
           避免 snapshot 之后又把新表格清掉）；
         · 收到高于 epoch 的 epc 时，先给该客户端补一条 clear(reason="round")，
           即使控制帧曾因队列溢出丢失，前端也不会残留旧轮表格。
+        2026-12-08 修改（review 第 2 轮修复）：
+        · isNew 与 seen 只按 EPC 计算，TID 变化不会再次判新；
+        · 手动 clear 若早于该客户端最近一次 snapshot，说明快照已覆盖清空后的
+          状态（含清空后新到的标签），直接跳过，避免把客户端新表格清掉。
         """
         for payload in batch:
             kind = payload.get("type")
@@ -635,12 +710,14 @@ class EpcWebSocketBridge:
                         state.epoch = max(state.epoch, clear_round)
                         self._queue_client(state, payload)
                         continue
-                # 手动 clear（无 round）：清已见集合并照常投递。
+                # 手动 clear（无 round）：快照已经覆盖它时跳过（2026-12-08 第 2 轮修复）。
+                seq_field = payload.get("_seq")
+                if isinstance(seq_field, int) and seq_field <= state.snapshot_seq:
+                    continue
                 state.seen.clear()
                 self._queue_client(state, payload)
             elif kind == "epc":
                 epc = str(payload.get("epc", ""))
-                tid = str(payload.get("tid", "") or "")
                 try:
                     round_id = int(payload.get("round", self._round) or 0)
                 except (TypeError, ValueError):
@@ -656,8 +733,9 @@ class EpcWebSocketBridge:
                         state,
                         {"type": "clear", "reason": "round", "round": round_id},
                     )
-                key = self._tag_key(epc, tid)
-                # isNew 按客户端算：这个客户端本轮第一次见到该 key
+                # 2026-12-08 修改（review 第 2 轮修复）：键只按 EPC，TID 仅是字段。
+                key = self._tag_key(epc)
+                # isNew 按客户端算：这个客户端本轮第一次见到该 EPC
                 is_new = key not in state.seen
                 self._seen_add(state, key)
                 self._queue_client(state, {**payload, "isNew": is_new})

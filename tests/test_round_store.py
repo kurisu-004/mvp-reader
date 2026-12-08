@@ -40,6 +40,7 @@ def reset_state(*, epc_repeat: int = 1) -> None:
     fake_reader.STATE["epc_result"] = 0
     fake_reader.STATE["present"] = True
     fake_reader.STATE["epc_repeat"] = epc_repeat
+    fake_reader.STATE["tag_before_ack"] = False
     fake_reader.STATE["seen_mids"].clear()
     fake_reader.STATE["last_inventory_cdata_hex"] = ""
     fake_reader.STATE["last_inventory_tid"] = None
@@ -135,6 +136,98 @@ def test_tid_mixed_single_row() -> None:
     check("get(epc, 不存在的 TID) 返回 None", store.get("MIX111", "E999") is None)
     # get(epc) 兼容入口仍能命中复合键记录。
     check("get(epc) 仍命中复合键记录", store.get("MIX111") is not None)
+
+
+def test_periodic_expiry_scan() -> None:
+    """2026-12-08 新增（review 第 2 轮修复）：过期扫描按周期触发。"""
+    from reader_backend import TagInfo, TagStore
+
+    store = TagStore(ttl=600.0)
+    store.add(TagInfo(epc="SCAN111", tid="E280"))
+    scans_after_first = store._expire_scan_count
+    next_at = store._next_expire_at
+    check("首次写入做过一次全表扫描", scans_after_first == 1, str(scans_after_first))
+    for _ in range(1000):
+        store.unique_count
+        store.get_by_key("SCAN111|E280")
+        store.add(TagInfo(epc="SCAN111", tid=""))
+    check(
+        "连续 1000 次读/写不再全表扫描",
+        store._expire_scan_count == scans_after_first,
+        f"{scans_after_first} -> {store._expire_scan_count}",
+    )
+    check(
+        "下次扫描排到 ttl 周期之后",
+        store._next_expire_at >= next_at,
+        f"{next_at:.3f} -> {store._next_expire_at:.3f}",
+    )
+
+    # 容量淘汰只删对应 epc 索引（不残留已淘汰 EPC 的索引项）。
+    bounded = TagStore(max_records=3)
+    for i in range(5):
+        bounded.add(TagInfo(epc=f"CAP{i}", tid="E280"))
+    check(
+        "容量淘汰后的 epc 索引与记录一致",
+        set(bounded._epc_index) == {"CAP2", "CAP3", "CAP4"},
+        str(sorted(bounded._epc_index)),
+    )
+
+
+def test_start_guard() -> None:
+    """2026-12-08 新增（review 第 2 轮修复）：并发 start 被串行化拒绝。"""
+    from reader_backend import ReaderBackend
+
+    backend = ReaderBackend()
+    backend.client = object()  # type: ignore[assignment]
+    backend._starting = True
+    try:
+        try:
+            backend.start_inventory([1])
+            check("启动中重复 start 抛 RuntimeError", False, "没有抛异常")
+        except RuntimeError as ex:
+            check("启动中重复 start 抛 RuntimeError", "启动中" in str(ex), str(ex))
+    finally:
+        backend._starting = False
+        backend.client = None
+
+
+def test_tags_before_ack_enter_new_round() -> None:
+    """2026-12-08 新增（review 第 2 轮修复）：盘点应答前的首批标签属于新轮。"""
+    from reader_backend import ReaderBackend, TagInfo
+
+    reset_state(epc_repeat=1)
+    fake_reader.STATE["tag_before_ack"] = True
+    backend = ReaderBackend()
+    rounds: list[int] = []
+    backend.on_round_start = rounds.append
+    try:
+        dev = backend.default_hid()
+        assert dev is not None
+        backend.connect_hid(dev)
+        # 人为塞一条旧轮数据，验证 start 仍然会清掉旧数据。
+        backend.store.add(TagInfo(epc="OLDACK01", tid="E280", antenna=1))
+        check("应答前用例：开始前有一张旧卡", backend.store.unique_count == 1)
+
+        rc = backend.start_inventory([1], continuous=True)
+        check("应答前用例：盘点命令被受理", rc == 0, str(rc))
+        check("应答前用例：开新轮回调一次", rounds == [1], str(rounds))
+        check("应答前用例：round_id 为 1", backend.store.round_id == 1, str(backend.store.round_id))
+        check("应答前用例：旧数据被清空", backend.store.get("OLDACK01") is None)
+        check(
+            "应答前到达的标签进入新轮",
+            wait_until(lambda: backend.store.unique_count >= 1),
+            str(backend.store.unique_count),
+        )
+        record = backend.store.get(fake_reader.FAKE_TAG["epc"])
+        check(
+            "应答前标签的 round_id 为新轮",
+            record is not None and record.round_id == 1,
+            repr(record),
+        )
+        check("新轮内仍然只有一张卡", backend.store.unique_count == 1, str(backend.store.unique_count))
+    finally:
+        fake_reader.STATE["tag_before_ack"] = False
+        backend.disconnect()
 
 
 def test_link_healthy() -> None:
@@ -247,6 +340,9 @@ def main() -> int:
         test_store_round_semantics()
         test_store_ttl_and_capacity()
         test_tid_mixed_single_row()
+        test_periodic_expiry_scan()
+        test_start_guard()
+        test_tags_before_ack_enter_new_round()
         test_link_healthy()
         test_backend_round_lifecycle()
     finally:

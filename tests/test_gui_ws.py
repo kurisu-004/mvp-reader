@@ -137,13 +137,13 @@ def main() -> int:
     restore = fake_reader.install()
     fake_reader.STATE["epc_repeat"] = 3
     app = QApplication.instance() or QApplication([])
-    window = reader_gui.MainWindow(ws_port=8797)
+    window = reader_gui.MainWindow(ws_port=8795)
     window.show()
 
     bridge = window._ws_bridge
     check("GUI 已启动推送桥", bridge is not None and bridge.running, str(bridge))
 
-    client = WsClient(bridge.url if bridge else "ws://127.0.0.1:8797")
+    client = WsClient(bridge.url if bridge else "ws://127.0.0.1:8795")
     client.start()
 
     try:
@@ -261,10 +261,80 @@ def main() -> int:
             str([x for x in msgs if x.get("type") == "status"][-2:]),
         )
 
+        # ---- 混合 TID 端到端：同一 EPC 先无 TID、后有 TID 只占一行 ----
+        # 2026-12-08 新增（review 第 2 轮修复）：展示层（GUI 表格 / 网页 tags /
+        # WS 事件）一律按 EPC 建键，TID 只是可更新字段，不拆行、不重复 isNew。
+        window.clear_btn.click()
+        wait_until(
+            app,
+            lambda: window.table.rowCount() == 0 and window.backend.store.unique_count == 0,
+        )
+        mixed_epc = "E200MIXTID00000000000001"
+        mixed_tid = "E2806894000000000000000B"
+        window.backend._handle_epc(fake_reader.make_epc_info(epc=mixed_epc, tid=""))
+        check(
+            "混合 TID：先无 TID 时 GUI 表格只 1 行",
+            wait_until(app, lambda: window.table.rowCount() == 1),
+            f"rows={window.table.rowCount()}",
+        )
+        check(
+            "混合 TID：store 只有 1 张",
+            window.backend.store.unique_count == 1,
+            str(window.backend.store.unique_count),
+        )
+        msgs = client.wait_for(
+            lambda m: any(x.get("type") == "epc" and x.get("epc") == mixed_epc for x in m),
+            timeout=5,
+            pump=app.processEvents,
+        )
+        first_events = [
+            x for x in msgs if x.get("type") == "epc" and x.get("epc") == mixed_epc
+        ]
+        check(
+            "混合 TID：首条 epc 标记 isNew",
+            bool(first_events) and first_events[-1].get("isNew") is True,
+            str(first_events[-1:]),
+        )
+
+        before_second = len(client.snapshot())
+        window.backend._handle_epc(fake_reader.make_epc_info(epc=mixed_epc, tid=mixed_tid))
+        check(
+            "混合 TID：TID 到达后仍只 1 行且 TID 单元格已更新",
+            wait_until(
+                app,
+                lambda: window.table.rowCount() == 1
+                and window.table.item(0, 5).text() == mixed_tid,
+            ),
+            f"rows={window.table.rowCount()}",
+        )
+        check(
+            "混合 TID：store 仍只有 1 张",
+            window.backend.store.unique_count == 1,
+            str(window.backend.store.unique_count),
+        )
+        msgs = client.wait_for(
+            lambda m: any(
+                x.get("type") == "epc"
+                and x.get("epc") == mixed_epc
+                and x.get("tid") == mixed_tid
+                for x in m[before_second:]
+            ),
+            timeout=5,
+            pump=app.processEvents,
+        )
+        second_events = [
+            x
+            for x in msgs[before_second:]
+            if x.get("type") == "epc" and x.get("epc") == mixed_epc
+        ]
+        check(
+            "混合 TID：TID 补上后同 EPC 不再标 isNew",
+            bool(second_events) and second_events[-1].get("isNew") is False,
+            str(second_events[-1:]),
+        )
+
         window.stop_btn.click()
         wait_until(app, lambda: not window._reading and window._busy == 0)
-
-        # ---- 清空列表 → 前端收到手动 clear（无 reason） ---- #
         before = len(client.snapshot())
         clears_before = sum(
             1 for x in client.snapshot() if x.get("type") == "clear"
@@ -401,6 +471,34 @@ def main() -> int:
             "前端收到 reading=false 的状态",
             any(m.get("type") == "status" and m.get("reading") is False for m in msgs),
             str([m for m in msgs if m.get("type") == "status"][-2:]),
+        )
+
+        # ---- 启动窗口内的网页 start_read 不重复下发 ----
+        # 2026-12-08 新增（review 第 2 轮修复）：_busy>0 时只提示「正在启动」，
+        # 不重开轮、不重复清表（对应 start_inventory 最长 3 秒的窗口）。
+        round_before_busy = window.backend.store.round_id
+        notices_before_busy = sum(
+            1 for x in client.snapshot() if x.get("type") == "notice"
+        )
+        window._busy += 1
+        window._ws_start_reading()
+        window._busy -= 1
+        msgs = client.wait_for(
+            lambda m: sum(1 for x in m if x.get("type") == "notice") > notices_before_busy,
+            timeout=5,
+            pump=app.processEvents,
+        )
+        new_notices = [x for x in msgs if x.get("type") == "notice"][notices_before_busy:]
+        check(
+            "启动窗口内重复 start 只提示正在启动",
+            any("正在启动" in x.get("message", "") for x in new_notices),
+            str(new_notices),
+        )
+        check(
+            "启动窗口内重复 start 未重开轮",
+            window.backend.store.round_id == round_before_busy
+            and not window.backend.is_reading,
+            f"round={window.backend.store.round_id} reading={window.backend.is_reading}",
         )
 
         # ---- 前端下发 clear：桌面端应清空列表 ---- #

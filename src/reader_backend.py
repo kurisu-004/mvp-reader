@@ -150,6 +150,12 @@ class TagStore:
         self._epc_index: dict[str, str] = {}
         self._total_reads = 0
         self._round_id = 0
+        # 2026-12-08 新增（review 第 2 轮修复）：过期扫描改为周期触发。
+        # 常态读/写只比较一次 monotonic 时间，不再每帧全表扫描。
+        # `_next_expire_at` 为下一次允许全表扫描的 monotonic 时间点。
+        self._next_expire_at = 0.0
+        # 测试用扫描计数器：每真正全表扫描一次 +1，便于断言常态不扫描。
+        self._expire_scan_count = 0
 
     # ---- 轮次 ---- #
     @property
@@ -177,7 +183,7 @@ class TagStore:
     @property
     def unique_count(self) -> int:
         with self._lock:
-            self._expire_locked(time.time())
+            self._maybe_expire_locked(time.time())
             return len(self._records)
 
     def get(self, epc: str, tid: str = "") -> TagRecord | None:
@@ -191,7 +197,7 @@ class TagStore:
         epc_n = _normalize_epc(epc)
         tid_n = _normalize_tid(tid)
         with self._lock:
-            self._expire_locked(time.time())
+            self._maybe_expire_locked(time.time())
             if tid_n:
                 return self._records.get(tag_key(epc_n, tid_n))
             record = self._records.get(epc_n)
@@ -212,13 +218,13 @@ class TagStore:
         在高码率下拖慢 UI 线程（review 第 1 轮修复）。
         """
         with self._lock:
-            self._expire_locked(time.time())
+            self._maybe_expire_locked(time.time())
             return self._records.get(key)
 
     def records(self) -> list[TagRecord]:
         """按首次读取时间排序的记录快照（只返回未超时的记录）。"""
         with self._lock:
-            self._expire_locked(time.time())
+            self._maybe_expire_locked(time.time())
             return sorted(self._records.values(), key=lambda r: r.first_seen)
 
     # ---- 写 ---- #
@@ -231,7 +237,8 @@ class TagStore:
         - TID 非空且精确键不存在、索引指向该 EPC 的「仅 EPC」记录 → 迁移到复合键；
         - TID 为空 → 用索引找到已有记录更新（无论复合还是仅 EPC），不新建；
         - 都没有 → 新建。
-        写入前先按 TTL 淘汰过期记录，新增后再按 max_records 淘汰最久未读的。
+        写入前按周期触发的 TTL 淘汰清理过期记录，新增后按 max_records 淘汰
+        最久未读的一条（review 第 2 轮修复：淘汰时只删对应 epc 索引，不整表重建）。
         """
         epc_n = _normalize_epc(tag.epc)
         if not epc_n:
@@ -240,7 +247,7 @@ class TagStore:
         tid_n = _normalize_tid(tag.tid)
         now = time.time()
         with self._lock:
-            self._expire_locked(now)
+            self._maybe_expire_locked(now)
             self._total_reads += 1
 
             existing_key: str | None = None
@@ -263,17 +270,16 @@ class TagStore:
                     existing_key = indexed
 
             if existing_key is None:
-                # 一次 O(n) 找出最久未读的记录并淘汰，避免每帧排序整表。
-                evicted = False
+                # 2026-12-08 修改（review 第 2 轮修复）：一次 O(n) 找出最久未读的
+                # 一条并淘汰，同时只删除该 EPC 的索引项（O(1)），不再全量重建索引。
                 while len(self._records) >= self.max_records:
                     oldest_key = min(
                         self._records,
                         key=lambda k: self._records[k].last_seen,
                     )
-                    del self._records[oldest_key]
-                    evicted = True
-                if evicted:
-                    self._rebuild_epc_index_locked()
+                    oldest = self._records.pop(oldest_key)
+                    if self._epc_index.get(oldest.epc) == oldest_key:
+                        self._epc_index.pop(oldest.epc, None)
                 record = TagRecord(
                     epc=epc_n,
                     pc=tag.pc,
@@ -318,26 +324,34 @@ class TagStore:
             self._total_reads = 0
             return count
 
-    def _rebuild_epc_index_locked(self) -> None:
-        """按当前记录重建 epc→key 索引（调用方必须已持锁）。
+    def _maybe_expire_locked(self, now: float) -> None:
+        """按周期触发过期扫描（调用方必须已持锁）。
 
-        仅 EPC 键优先，其次保留先出现的复合键，保证 TID 缺失时能复用记录。
+        2026-12-08 新增（review 第 2 轮修复）：常态读/写只做一次时间比较，
+        只有到达 `_next_expire_at` 才全表扫描一次，扫描间隔取
+        `max(0.05, min(ttl, 60.0))` 秒；ttl<=0 时每次命中都扫描。
         """
-        index: dict[str, str] = {}
-        for key, record in self._records.items():
-            current = index.get(record.epc)
-            if current is None or key == record.epc:
-                index[record.epc] = key
-        self._epc_index = index
+        if now < self._next_expire_at:
+            return
+        if self.ttl <= 0:
+            interval = 0.0
+        else:
+            interval = max(0.05, min(self.ttl, 60.0))
+        self._next_expire_at = now + interval
+        self._expire_locked(now)
 
     def _expire_locked(self, now: float) -> None:
-        """淘汰 last_seen 超过 TTL 的记录（调用方必须已持锁）。"""
+        """淘汰 last_seen 超过 TTL 的记录（调用方必须已持锁）。
+
+        2026-12-08 修改（review 第 2 轮修复）：只删除被淘汰记录各自的 epc
+        索引项，避免每次扫描都全量重建索引。
+        """
+        self._expire_scan_count += 1
         stale = [key for key, record in self._records.items() if now - record.last_seen > self.ttl]
-        if not stale:
-            return
         for key in stale:
-            del self._records[key]
-        self._rebuild_epc_index_locked()
+            record = self._records.pop(key, None)
+            if record is not None and self._epc_index.get(record.epc) == key:
+                self._epc_index.pop(record.epc, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -379,6 +393,9 @@ class ReaderBackend:
         self._send_lock = threading.RLock()
         self._reading = False
         self._stop_requested = False
+        # 2026-12-08 新增（review 第 2 轮修复）：盘点命令执行中的串行化标志。
+        # 防止网页端双击等并发 start 在命令窗口内重复开轮/清表。
+        self._starting = False
         # 2026-12-08 新增（review 第 1 轮修复）：是否接受标签帧。盘点命令发出前
         # 就置 True，停止命令发出前置 False；`_reading` 仍只表示「界面处于读取中」。
         # 这样真实读写器在盘点应答前/交错上报的首批标签不会被误当停止后在途帧丢弃。
@@ -394,6 +411,11 @@ class ReaderBackend:
     @property
     def is_reading(self) -> bool:
         return self._reading
+
+    @property
+    def is_starting(self) -> bool:
+        """盘点命令是否正在下发中（2026-12-08，review 第 2 轮修复）。"""
+        return self._starting
 
     @property
     def link_healthy(self) -> bool:
@@ -469,6 +491,10 @@ class ReaderBackend:
         self._reading = False
         self._accept_frames = False
         self._stop_requested = False
+        self._starting = False
+        # 2026-12-08 新增（review 第 2 轮修复）：新连接的超时计数从 0 开始，
+        # 避免复用同一 backend 重连后沿用上一次连接的失败计数误判链路不健康。
+        self.send_timeout_count = 0
 
     def disconnect(self, timeout: float = 1.5) -> None:
         """停止盘点并关闭连接；重复调用无副作用。
@@ -483,6 +509,10 @@ class ReaderBackend:
         self._reading = False
         self._accept_frames = False
         self._stop_requested = True
+        # 2026-12-08 新增（review 第 2 轮修复）：断开后超时计数清零，
+        # 下一次连接（_attach）也从 0 开始，不继承旧连接的失败计数。
+        self.send_timeout_count = 0
+        self._starting = False
         if client is None:
             return
         if was_reading:
@@ -507,12 +537,16 @@ class ReaderBackend:
             self.send_timeout_count = 0
         return rc
 
-    def reader_info(self) -> dict:
-        """读取序列号与版本信息；失败时返回 {"error": 原因}。"""
+    def reader_info(self, timeout: float = 3.0) -> dict:
+        """读取序列号与版本信息；失败时返回 {"error": 原因}。
+
+        2026-12-08 修改（review 第 2 轮修复）：新增可选 timeout，
+        服务退出路径可用更短等待，避免 SDK 卡顿拖过 SIGTERM 时限。
+        """
         client = self._require_client()
         info = MsgAppGetReaderInfo()
         with self._send_lock:
-            rc = self._send_syn(client, info, timeout=3.0)
+            rc = self._send_syn(client, info, timeout=timeout)
         if rc is None:
             return {"error": "查询超时"}
         if rc != 0:
@@ -526,19 +560,28 @@ class ReaderBackend:
         }
 
     # ---- 盘点启停 ---- #
-    def start_inventory(self, antennas: list[int], continuous: bool = True) -> int:
+    def start_inventory(
+        self, antennas: list[int], continuous: bool = True, timeout: float = 3.0
+    ) -> int:
         """下发盘点命令。continuous=True 时读写器持续上报，直到调用 stop_inventory()。
 
-        2026-12-08 修改：命令受理成功后开启新一轮（清空去重表并回调 on_round_start）。
+        2026-12-08 修改（review 第 2 轮修复）：**先开轮再放行标签**——在发送
+        盘点命令之前就 `begin_round()` 并打开 `_accept_frames`，这样盘点应答
+        之前到达的首批标签会落在新轮里，不会被随后清表误删。命令失败时本轮
+        保持为空（不回滚已清空的上一轮），`_reading` 不变。
         """
-        return self._start_inventory(antennas, continuous, reset_stop=True, new_round=True)
+        return self._start_inventory(
+            antennas, continuous, reset_stop=True, new_round=True, timeout=timeout
+        )
 
-    def reissue_inventory(self, antennas: list[int]) -> int:
+    def reissue_inventory(self, antennas: list[int], timeout: float = 3.0) -> int:
         """单次盘点模式下重发一轮盘点；已经请求停止时不再发送。
 
         2026-12-08 修改：重发属于同一轮，不开启新轮、不清空去重表。
         """
-        return self._start_inventory(antennas, continuous=False, reset_stop=False, new_round=False)
+        return self._start_inventory(
+            antennas, continuous=False, reset_stop=False, new_round=False, timeout=timeout
+        )
 
     def _start_inventory(
         self,
@@ -547,6 +590,7 @@ class ReaderBackend:
         *,
         reset_stop: bool,
         new_round: bool = False,
+        timeout: float = 3.0,
     ) -> int:
         client = self._require_client()
         mask = antenna_mask(antennas) if antennas else ALL_ANTENNA_MASK
@@ -558,34 +602,44 @@ class ReaderBackend:
             readTid=ParamEpcReadTid(self.tid_mode, self.tid_words),
         )
         with self._send_lock:
+            # 2026-12-08 新增（review 第 2 轮修复）：串行化盘点命令，
+            # 并发 start（如网页端双击）直接拒绝，避免重复开轮/清表。
+            if self._starting:
+                raise RuntimeError("启动中")
             # 停止请求可能和单次重发同时发生；在锁内判断，避免停止之后又发一轮盘点。
             if reset_stop:
                 self._stop_requested = False
             elif self._stop_requested:
                 raise RuntimeError("已请求停止读取")
-            # 2026-12-08 修改（review 第 1 轮修复）：盘点命令发出前就接受标签帧，
-            # 防止真实读写器在应答帧之前/交错上报的首批标签被当成在途帧丢弃；
-            # 命令失败再回滚为 False。
-            self._accept_frames = True
+            self._starting = True
             try:
-                rc = self._send_syn(client, msg, timeout=3.0)
-            except Exception:
-                self._accept_frames = False
-                raise
-        if rc is None:
-            self._accept_frames = False
-            raise RuntimeError("盘点命令超时，读写器没有应答")
-        if rc != 0:
-            self._accept_frames = False
-            detail = getattr(msg, "rtMsg", "") or ""
-            raise RuntimeError(f"盘点命令失败：rtCode={rc} {detail}".strip())
-        # 2026-12-08 新增：只有命令受理成功才开新轮并进入读取状态；
-        # 命令失败时保持上一轮数据不变。
-        if new_round:
-            round_id = self.store.begin_round()
-            _notify(self.on_round_start, round_id)
-        self._reading = True
-        return rc
+                # 2026-12-08 修改（review 第 2 轮修复）：开新轮/清表/回调都放在
+                # 发送盘点命令之前、仍在锁内完成。真实读写器可能在应答帧之前
+                # 上报首批标签，此时它们已经属于新轮，不会被 begin_round 清掉。
+                if new_round:
+                    round_id = self.store.begin_round()
+                    _notify(self.on_round_start, round_id)
+                # 2026-12-08 修改（review 第 1 轮修复）：盘点命令发出前就接受标签帧。
+                self._accept_frames = True
+                try:
+                    rc = self._send_syn(client, msg, timeout=timeout)
+                except Exception:
+                    self._accept_frames = False
+                    raise
+                if rc is None:
+                    self._accept_frames = False
+                    raise RuntimeError("盘点命令超时，读写器没有应答")
+                if rc != 0:
+                    self._accept_frames = False
+                    detail = getattr(msg, "rtMsg", "") or ""
+                    raise RuntimeError(f"盘点命令失败：rtCode={rc} {detail}".strip())
+                # 2026-12-08 修改（review 第 2 轮修复）：并发 stop 可能已在等待锁时
+                # 置 `_stop_requested=True`，这里不再把 `_reading` 改回 True。
+                if not self._stop_requested:
+                    self._reading = True
+                return rc
+            finally:
+                self._starting = False
 
     def stop_inventory(self, timeout: float = 3.0) -> int | None:
         """下发停止命令，返回读写器应答码（None 表示无应答但本地已按停止处理）。
@@ -593,12 +647,16 @@ class ReaderBackend:
         2026-12-08 起停止不清理去重表：下一次 start_inventory 成功后才开启新轮。
         2026-12-08 修改（review 第 1 轮修复）：发送停止命令**之前**关闭标签帧
         接收门控，避免停止应答返回后仍有尾帧进入本轮；新增可选 timeout 便于退出。
+        2026-12-08 修改（review 第 2 轮修复）：停止标志在 `_send_lock` 内再次设置，
+        与并发 start 的「开轮 + _reading=True」严格串行，避免 stop 完成后又变回读取中。
         """
         client = self._require_client()
         self._stop_requested = True
         self._accept_frames = False
         try:
             with self._send_lock:
+                self._stop_requested = True
+                self._accept_frames = False
                 return self._send_syn(client, MsgBaseStop(), timeout=timeout)
         finally:
             self._reading = False

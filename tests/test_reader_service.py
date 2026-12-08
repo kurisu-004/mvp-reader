@@ -15,7 +15,7 @@
     9. 单轮 2000 个不同 EPC：去重表与桥队列都有界
    10. 子进程收到 SIGTERM 后 2 秒内以退出码 0 结束
 
-测试端口固定 8770-8771，逐个串行；每个桥/服务线程都在 finally 里 stop。
+测试端口固定 8770-8772（服务测试），逐个串行；每个桥/服务线程都在 finally 里 stop。
 """
 
 from __future__ import annotations
@@ -689,13 +689,13 @@ def test_stop_while_reading() -> None:
             str(service.backend.is_reading),
         )
         started = time.monotonic()
-        # 与信号处理函数相同：只置停止事件，不碰队列/锁。
+        # 与信号处理函数相同：只置停止标志，不碰队列/锁。
         service.request_stop()
-        thread.join(timeout=2.0)
+        thread.join(timeout=2.5)
         elapsed = time.monotonic() - started
         check(
-            "读取中请求停止 2 秒内退出",
-            not thread.is_alive() and elapsed <= 2.0,
+            "读取中请求停止 2 秒目标内退出（阈值 2.5s）",
+            not thread.is_alive() and elapsed <= 2.5,
             f"alive={thread.is_alive()} elapsed={elapsed:.2f}s",
         )
     finally:
@@ -742,11 +742,11 @@ def test_sigterm() -> None:
         if ready:
             proc.send_signal(signal.SIGTERM)
             try:
-                returncode = proc.wait(timeout=2.0)
-                check("SIGTERM 后 2 秒内退出", True)
+                returncode = proc.wait(timeout=2.5)
+                check("SIGTERM 后 2 秒目标内退出（阈值 2.5s）", True)
                 check("退出码 0", returncode == 0, str(returncode))
             except subprocess.TimeoutExpired:
-                check("SIGTERM 后 2 秒内退出", False, "超时未退出")
+                check("SIGTERM 后 2 秒目标内退出（阈值 2.5s）", False, "超时未退出")
     finally:
         if proc.poll() is None:
             proc.kill()

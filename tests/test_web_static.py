@@ -91,10 +91,15 @@ def main() -> int:
     )
     check("每行渲染 TID（空显示 -）", 'row.querySelector(".tid-cell").textContent = t.tid || "-"' in js)
 
-    # ---- 4. 复合键与有界标签表（R2 / R6） ---- #
+    # ---- 4. 按 EPC 建键 / 有界标签表（R2 / R6，review 第 2 轮修复） ---- #
     check("app.js 定义了 MAX_TAGS = 500", "const MAX_TAGS = 500" in js)
     check("超过上限时淘汰最旧标签", "while (tags.size > MAX_TAGS)" in js and "evictOldestTags" in js)
-    check("标签键为 EPC + TID", "epc + TAG_KEY_SEP + tid" in js)
+    check(
+        "标签键为 EPC（TID 只作为可更新字段）",
+        "TAG_KEY_SEP" not in js and "return t.epc" in js,
+        "仍在使用 EPC+TID 复合键" if "TAG_KEY_SEP" in js else "",
+    )
+    check("空 TID 不覆盖已有 TID", 'tid: tid || (prev ? prev.tid : "")' in js)
     check("upsert 使用 t.tid", "t.tid" in js)
     check("事件日志保留 300 行", "childElementCount > 300" in js)
 
