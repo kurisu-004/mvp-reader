@@ -8,6 +8,10 @@
 2026-12-08 新增：读取 TID、轮次级去重、无界面常驻服务（热插拔自动发现/重连）、
 写命令预留框架（只校验并回 `not_implemented`，**不会向读写器下发写指令**）。
 
+2026-12-09 新增（面向工控机长期后台运行）：主循环异常保活、WebSocket 桥线程自愈、
+SDK 线程 daemon 化与有界等待（进程不再被卡死、反复拔插不泄漏线程）、
+SDK print 与后台线程异常转日志、`--log-file` 滚动落盘。
+
 ![界面截图](docs/screenshot.png)
 
 ## 功能
@@ -69,7 +73,7 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 
 ### 无界面常驻服务参数
 
-`src/reader_service.py` / `scripts/run_service.sh` 支持以下 7 个参数：
+`src/reader_service.py` / `scripts/run_service.sh` 支持以下 8 个参数：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
@@ -80,6 +84,7 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 | `--ttl` | `600` | 去重表记录保留秒数（默认 600s） |
 | `--tid-words` | `6` | 盘点请求的 TID 长度，单位 word（范围 1..16） |
 | `--log-level` | `info` | 日志级别，可选 debug/info/warning/error/critical；日志写到 **stderr** |
+| `--log-file` | 不写 | 同时把日志滚动写入文件（单文件 5MiB，保留 3 份）；无人值守后台运行时建议开启 |
 
 ```bash
 uv run python src/reader_service.py --tcp 192.168.1.168:8160 --ws-host 0.0.0.0 --ws-port 8765
@@ -370,14 +375,29 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 - 所有控制指令（含 WS 回调与链路事件）都进**有界控制队列（256）**，
   由主循环串行执行，SDK 调用不在 WebSocket 事件循环线程里跑。
 
+### 常驻韧性（2026-12-09 新增）
+
+面向「长期跑在工控机后台、无人值守」补的几条保障：
+
+- **主循环不因单次异常退出**：指令执行、连接轮询里任何未预期异常只记日志（带堆栈），
+  服务继续运行；异常路径同样推进轮询周期，不会空转。
+- **WebSocket 桥自愈**：桥线程意外退出后，轮询周期内自动重启（失败按 2/4/8/16/30 秒退避），
+  并推一条 `notice` 提示前端重连——不再出现「进程活着但前端连不上」的假活状态。
+- **SDK 线程可回收**：厂商 SDK 的接收/解析线程强制 daemon，ringLock 等待上限 1 秒。
+  连接没干净关闭（SDK 卡死、close 抛异常）时进程仍能退出，反复拔插不泄漏线程。
+- **日志不丢**：SDK 内部的 print() 统一转到日志（stdout 不可写时也不会把 SDK 线程打死）；
+  后台线程未捕获的异常写入日志；`--log-file` 提供滚动落盘。
+- **退出信号**：`SIGINT` / `SIGTERM` / `SIGBREAK`（Windows）都走「停盘点 → 断连接 → 停桥」。
+
 #### 已知限制
 
-- **TCP 连接尝试中收到 SIGTERM**：`connect_tcp` 调用 `GClient.openTcp((host, port))`
-  未传 timeout，SDK 默认连接超时为 **3 秒**。若 `SIGTERM` 恰好落在连接尝试中，
-  进程退出可能超过「2 秒」目标（最坏约 **4.7 秒**，含停止/断开等收尾）。
-  HID 与空闲场景已实测约 **0.1–2 秒**，满足目标。
-  缓解方式：正常路径先下发 `stop_read` 再退出；或后续核对 SDK 后给 `openTcp`
-  传入更短 timeout。
+- **TCP 连接尝试中收到 SIGTERM**（2026-12-09 实测）：SDK 连接超时已从缺省 **3 秒**
+  收紧到 **2.0 秒**（`connect_tcp` 给 `openTcp` 显式传 `timeout`）。用黑洞地址
+  `192.0.2.1` 实测：信号在连接开始 0.3 秒后到达约 **1.7 秒**退出；信号恰好落在
+  连接刚开始时约 **2.04 秒**——只是压线，**仍可能略超 2 秒目标**（修复前约 3 秒以上）。
+  HID 与空闲场景实测约 **0.1–2 秒**。要彻底压进 2 秒，需把 TCP 连接挪出主循环线程（当前未做）。
+- **进程退出不再被 SDK 线程卡住**（2026-12-09）：SDK 线程原先是非 daemon 线程，
+  连接没干净关闭时解释器退出阶段会一直等它们，`SIGTERM` 之后进程挂死、只能被 `SIGKILL`。
 - **写 TID 未实现**：当前版本只读取 EPC/TID；写命令仅做参数校验并回
   `not_implemented`（见上文「写命令预留」），**不会向读写器下发任何写指令**。
   写 TID（写标签区）属于实验性/未实现能力。
@@ -402,6 +422,9 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 日志输出到 **stderr**，由 `--log-level` 控制（`debug` / `info` / `warning` / `error` / `critical`）。
 重连、拔插、指令执行、写命令拒绝都会记录；`SIGINT` / `SIGTERM` 会先停止盘点、断开连接再退出。
 
+2026-12-09 起：`--log-file PATH` 可把同一份日志滚动写入文件（5MiB × 3 份）；
+厂商 SDK 的 print() 与后台线程未捕获异常都会进日志，不再散落到 stdout 或直接丢失。
+
 ## 目录结构
 
 ```
@@ -419,7 +442,7 @@ scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 │   ├── reader_service.py     # 无界面常驻服务（HID/TCP 自动连接 + WS 广播）
 │   ├── reader_backend.py     # 连接 / 盘点启停 / 轮次与 EPC+TID 去重（不依赖 GUI）
 │   ├── reader_gui.py         # PyQt6 界面
-│   ├── reader_link.py        # HID 接口选择 / 设备稳定身份 / 客户端打开 / 命令编码
+│   ├── reader_link.py        # HID 接口选择 / 设备稳定身份 / 客户端打开 / 命令编码 / SDK 运行时补丁
 │   ├── write_commands.py     # 写命令校验与 not_implemented 拒绝（不碰 SDK）
 │   ├── epc_ws_server.py      # WebSocket 推送桥（轮次去重 → 网页前端）
 │   ├── epc_simulator.py      # 无硬件演示：模拟标签流 + 静态服务

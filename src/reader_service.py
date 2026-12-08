@@ -22,7 +22,9 @@
 from __future__ import annotations
 
 import argparse
+import io
 import logging
+import logging.handlers
 import math
 import os
 import queue
@@ -72,6 +74,10 @@ POLL_WAIT_CAP = 0.2
 SHUTDOWN_JOIN_TIMEOUT = 1.2
 
 DEFAULT_TCP_PORT = 8160
+
+# 2026-12-09 新增：--log-file 的滚动策略（无人值守时防止日志撑爆磁盘）。
+LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
+LOG_FILE_BACKUP_COUNT = 3
 
 
 @dataclass
@@ -123,6 +129,11 @@ class ReaderService:
 
         self._serial = ""
         self._current_identity: tuple | None = None
+        # 2026-12-09 新增：WebSocket 桥自愈。只有 run() 真正起过桥才允许重启，
+        # 避免测试里直接调 _poll() 时意外占用端口。
+        self._bridge_started = False
+        self._bridge_restart_failures = 0
+        self._next_bridge_retry_at = 0.0
         # 2026-12-08 新增（review 第 1 轮修复）：连接代次。每次成功连接 +1，
         # 链路断开事件携带发生时代次，handler 只处理当前代次，避免抖动/重连竞态。
         self._connection_generation = 0
@@ -232,33 +243,45 @@ class ReaderService:
         self._next_poll_at = 0.0
         try:
             self.bridge.start()
+            self._bridge_started = True
             LOGGER.info("服务已启动，WebSocket：%s", self.bridge.url)
             while not self._stop_requested:
-                now = self._clock()
-                wait = self._next_poll_at - now
-                if wait < 0:
-                    wait = 0.0
-                # 2026-12-08 修改（review 第 1 轮修复）：最长阻塞 0.2 秒，
-                # 收到 SIGTERM（只置标志）后也能很快退出 queue.get。
-                cap = max(0.01, min(float(self.config.poll_interval), POLL_WAIT_CAP))
-                wait = min(wait, cap)
                 try:
-                    action, data = self._commands.get(timeout=wait)
-                except queue.Empty:
-                    pass
-                else:
-                    if action != _WAKE:
-                        self._handle_command(action, data)
-                    self._drain_commands()
-
-                if self._stop_requested:
-                    break
-                now = self._clock()
-                if now >= self._next_poll_at:
-                    self._poll()
+                    self._tick()
+                except Exception:  # noqa: BLE001 - 常驻服务不能因单次异常退出
+                    # 2026-12-09 新增：任何未预期异常只记日志，服务继续跑。
+                    LOGGER.exception("主循环出现未预期异常，已忽略并继续运行")
+                    # 异常路径也要推进轮询周期，避免下一轮立刻空转。
                     self._next_poll_at = self._clock() + self.config.poll_interval
+                    time.sleep(0.05)
         finally:
             self._shutdown()
+
+    def _tick(self) -> None:
+        """主循环的一次迭代：取指令 → 必要时轮询连接（2026-12-09 拆出，便于容错）。"""
+        now = self._clock()
+        wait = self._next_poll_at - now
+        if wait < 0:
+            wait = 0.0
+        # 2026-12-08 修改（review 第 1 轮修复）：最长阻塞 0.2 秒，
+        # 收到 SIGTERM（只置标志）后也能很快退出 queue.get。
+        cap = max(0.01, min(float(self.config.poll_interval), POLL_WAIT_CAP))
+        wait = min(wait, cap)
+        try:
+            action, data = self._commands.get(timeout=wait)
+        except queue.Empty:
+            pass
+        else:
+            if action != _WAKE:
+                self._handle_command(action, data)
+            self._drain_commands()
+
+        if self._stop_requested:
+            return
+        now = self._clock()
+        if now >= self._next_poll_at:
+            self._poll()
+            self._next_poll_at = self._clock() + self.config.poll_interval
 
     def _drain_commands(self) -> None:
         """非阻塞取空队列里已排队的指令。"""
@@ -395,10 +418,40 @@ class ReaderService:
     # ------------------------------------------------------------------ #
     # 连接管理（主循环周期调用）
     # ------------------------------------------------------------------ #
+    def _ensure_bridge(self) -> None:
+        """WebSocket 桥线程意外退出时自愈重启（2026-12-09 新增）。
+
+        桥线程一旦死掉，publish_* 会静默丢弃、前端再也连不上，而服务进程还活着——
+        无人值守时等于「假活」。这里在轮询周期里检查并重启，失败按指数退避。
+        """
+        if not self._bridge_started or self.bridge.running:
+            return
+        now = self._clock()
+        if now < self._next_bridge_retry_at:
+            return
+        LOGGER.error("WebSocket 桥线程已停止，尝试自动重启")
+        try:
+            self.bridge.stop(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.bridge.start(timeout=5.0)
+        except Exception as ex:  # noqa: BLE001 - 重启失败继续退避，不让服务退出
+            self._bridge_restart_failures += 1
+            delay = min(30.0, 2.0 ** min(self._bridge_restart_failures, 5))
+            self._next_bridge_retry_at = self._clock() + delay
+            LOGGER.error("WebSocket 桥重启失败：%s（%.1f 秒后再试）", ex, delay)
+            return
+        self._bridge_restart_failures = 0
+        self._next_bridge_retry_at = 0.0
+        LOGGER.info("WebSocket 桥已重启：%s", self.bridge.url)
+        self.bridge.notify("warn", "推送服务已自动重启，前端请重新连接")
+
     def _poll(self) -> None:
         """一次周期检查：按配置走 TCP 或 HID 自动发现。"""
         if self._stop_requested:
             return
+        self._ensure_bridge()
         try:
             if self.config.tcp is not None:
                 self._poll_tcp()
@@ -638,16 +691,90 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("debug", "info", "warning", "error", "critical"),
         help="日志级别（默认 info，输出到 stderr）",
     )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "同时把日志写到文件（滚动：单文件 5MiB，保留 3 份）；"
+            "无人值守/后台运行时建议开启"
+        ),
+    )
     return parser
+
+
+class _LoggingStream:
+    """把 SDK 的 print 输出转到日志（2026-12-09 新增）。
+
+    厂商 SDK 在多处 except 里直接 print()。后台常驻时 stdout 可能不可写
+    （nohup、已关闭的管道、Windows 服务），print 会在 SDK 接收线程里抛异常
+    并把线程打死；改走日志后既留痕又不会崩。
+    """
+
+    def __init__(self, logger: logging.Logger, level: int = logging.INFO) -> None:
+        self._logger = logger
+        self._level = level
+
+    def write(self, text: str) -> int:
+        for line in str(text).splitlines():
+            line = line.strip()
+            if line:
+                self._logger.log(self._level, "stdout: %s", line)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("stdout 已重定向到日志")
+
+
+def _install_thread_excepthook() -> None:
+    """后台线程里未捕获的异常写进日志（2026-12-09 新增）。
+
+    默认只会打到 stderr；无人值守时 stderr 往往无处可查，SDK 线程「悄悄死掉」
+    就成了无头案。
+    """
+
+    def _hook(args) -> None:
+        name = getattr(args.thread, "name", "?")
+        LOGGER.error(
+            "线程 %s 未捕获异常：%s",
+            name,
+            args.exc_value,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    threading.excepthook = _hook
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    if args.log_file:
+        try:
+            handlers.append(
+                logging.handlers.RotatingFileHandler(
+                    args.log_file,
+                    maxBytes=LOG_FILE_MAX_BYTES,
+                    backupCount=LOG_FILE_BACKUP_COUNT,
+                    encoding="utf-8",
+                )
+            )
+        except OSError as ex:
+            print(f"无法打开日志文件 {args.log_file}：{ex}", file=sys.stderr)
+            return 2
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
+        handlers=handlers,
     )
+    # 2026-12-09 新增：SDK 的 print 走日志；后台线程异常留痕。
+    _install_thread_excepthook()
+    sys.stdout = _LoggingStream(LOGGER)
     config = ServiceConfig(
         tcp=args.tcp,
         ws_host=args.ws_host,
@@ -664,10 +791,20 @@ def main(argv: list[str] | None = None) -> int:
         # 不加锁、不操作队列，避免打断主线程时死锁。
         service.request_stop()
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    # 2026-12-09 修改：SIGBREAK（Windows 工控机 Ctrl+Break / 服务停止）也注册。
+    for _name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        _sig = getattr(signal, _name, None)
+        if _sig is None:
+            continue
+        try:
+            signal.signal(_sig, _on_signal)
+        except (ValueError, OSError):  # 非主线程或平台不支持时忽略
+            pass
     try:
         service.run()
+    except Exception as ex:  # noqa: BLE001 - 启动失败（如端口被占）要留下明确原因
+        LOGGER.critical("服务启动或运行失败：%s", ex, exc_info=True)
+        return 1
     finally:
         service.stop()
     return 0

@@ -3,7 +3,10 @@
 USB-HID 与 TCP 两条链路共用这一层。
 """
 
+
 from __future__ import annotations
+
+import threading
 
 import hid
 from uhf.reader import EnumG, GClient
@@ -11,6 +14,91 @@ from uhf.reader import EnumG, GClient
 VID = 0x03EB
 PID = 0x2421
 VENDOR_USAGE_PAGE = 0xFF00  # 厂商自定义 HID 接口的 usage page
+
+# 2026-12-09 新增：SDK ringLock 上 wait() 的最长等待秒数。
+# SDK 的接收线程与解析线程都用无超时的 ringLock.wait()，close() 只 notifyAll 一次；
+# 一旦唤醒丢失（close 恰好落在「检查 keepReceived」与「进入 wait」之间），
+# 这两个线程会永久阻塞。它们又是非 daemon 线程，会让进程在解释器退出时卡死。
+SDK_RING_WAIT_MAX = 1.0
+
+
+class _BoundedCondition(threading.Condition):
+    """给 SDK 的 ringLock 用：wait() 一律带上限，保证线程一定能醒来复查 keepReceived。"""
+
+    def wait(self, timeout=None):  # noqa: D102 - 与 threading.Condition.wait 同签名
+        if timeout is None or timeout > SDK_RING_WAIT_MAX:
+            timeout = SDK_RING_WAIT_MAX
+        return super().wait(timeout)
+
+
+class _DaemonThreading:
+    """threading 的代理：SDK 模块里创建的线程一律 daemon。
+
+    SDK 的 HidClient.open / TcpClient.open 创建接收线程与解析线程时都没有
+    daemon=True。非 daemon 线程会阻塞解释器退出——连接没干净关闭（SDK 卡死、
+    close 抛异常）时，SIGTERM 之后进程会一直挂着，只能被 SIGKILL。
+    """
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+    def Thread(self, *args, **kwargs):  # noqa: N802 - 与 threading.Thread 同名
+        kwargs.setdefault("daemon", True)
+        return threading.Thread(*args, **kwargs)
+
+
+def patch_sdk_runtime() -> None:
+    """让厂商 SDK 的后台线程可回收、且绝不阻塞进程退出（长期常驻必备）。
+
+    2026-12-09 新增，三处补丁，缺一不可：
+      1. HidClient.startReceived 静默关闭（原有行为，见 patch_hid_close_quietly）；
+      2. SDK 创建的线程强制 daemon —— 连接未干净关闭时进程仍能退出；
+      3. ringLock 换成有界等待的 Condition —— close() 后线程最迟 1 秒内退出，
+         反复热插拔不会泄漏线程。
+
+    幂等：重复调用只生效一次。必须在创建任何 GClient 之前调用。
+    """
+    from uhf.reader.communication import CommunicationInter
+    from uhf.reader.communication import hid as sdk_hid
+    from uhf.reader.communication import serial_client as sdk_serial
+    from uhf.reader.communication import tcp_client as sdk_tcp
+    from uhf.reader.communication.hid import HidClient
+
+    if getattr(CommunicationInter, "_mvp_reader_runtime_patched", False):
+        return
+
+    # 1) HID 关闭时不再刷 read error
+    if not getattr(HidClient, "_quiet_close_patched", False):
+
+        def start_received(self):  # noqa: N802
+            while self.keepReceived:
+                try:
+                    with self.ringLock:
+                        recv = self.client.read(64, 1000)
+                        if recv:
+                            self.ringBuffer.writeData(recv)
+                            self.ringLock.notify()
+                            self.ringLock.wait()
+                except Exception:
+                    # 关闭设备时的正常竞态：接收线程退出即可，不必刷屏
+                    self.keepReceived = False
+
+        HidClient.startReceived = start_received
+        HidClient._quiet_close_patched = True
+
+    # 2) SDK 线程一律 daemon
+    for module in (sdk_hid, sdk_tcp, sdk_serial):
+        module.threading = _DaemonThreading()
+
+    # 3) ringLock 有界等待
+    original_init = CommunicationInter.__init__
+
+    def _init(self):
+        original_init(self)
+        self.ringLock = _BoundedCondition()
+
+    CommunicationInter.__init__ = _init
+    CommunicationInter._mvp_reader_runtime_patched = True
 
 
 def patch_hid_close_quietly() -> None:
@@ -25,27 +113,11 @@ def patch_hid_close_quietly() -> None:
     HidClient.close() 的顺序是「先 client.close() 关设备，再置 keepReceived=False」，
     正阻塞在 read(64, 1000) 的接收线程会因此抛 read error。
     这里把同一段逻辑换成静默退出——行为不变，只是不刷屏。
+
+    2026-12-09 起本函数只是兼容入口，实际统一走 patch_sdk_runtime()
+    （静默关闭 + daemon 线程 + ringLock 有界等待）。
     """
-    from uhf.reader.communication.hid import HidClient
-
-    if getattr(HidClient, "_quiet_close_patched", False):
-        return
-
-    def start_received(self):  # noqa: N802
-        while self.keepReceived:
-            try:
-                with self.ringLock:
-                    recv = self.client.read(64, 1000)
-                    if recv:
-                        self.ringBuffer.writeData(recv)
-                        self.ringLock.notify()
-                        self.ringLock.wait()
-            except Exception:
-                # 关闭设备时的正常竞态：接收线程退出即可，不必刷屏
-                self.keepReceived = False
-
-    HidClient.startReceived = start_received
-    HidClient._quiet_close_patched = True
+    patch_sdk_runtime()
 
 
 def list_interfaces(vid: int = VID, pid: int = PID) -> list[dict]:
@@ -163,7 +235,7 @@ def describe_interfaces(devices: list[dict]) -> None:
 
 def open_hid_client(dev: dict) -> tuple[GClient, bool]:
     """打开厂商数据接口，返回 (client, 是否成功)。"""
-    patch_hid_close_quietly()
+    patch_sdk_runtime()
     client = GClient()
     try:
         opened = client.openUsbHid(dev["path"])

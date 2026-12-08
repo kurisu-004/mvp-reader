@@ -27,6 +27,7 @@ from reader_link import (  # noqa: E402
     antenna_mask,
     list_interfaces,
     open_hid_client,
+    patch_sdk_runtime,
     pick_data_interface,
 )
 from uhf.reader import (  # noqa: E402
@@ -378,6 +379,10 @@ class ReaderBackend:
         self.tid_words = tid_words
         self.tid_mode = EnumG.ParamTidMode_Auto.value if tid_mode is None else int(tid_mode)
 
+        # 2026-12-09 新增：SDK 线程必须 daemon 且可回收，否则连接未干净关闭时
+        # 进程会在解释器退出阶段卡死（SIGTERM 失效）。TCP 路径同样需要。
+        patch_sdk_runtime()
+
         self.client: GClient | None = None
         self.target = ""
         self.store = store or TagStore()
@@ -463,15 +468,17 @@ class ReaderBackend:
         self.target = f"USB-HID {path}"
         return self.target
 
-    # 2026-12-08 已知限制：openTcp 未传 timeout，SDK 默认 3 秒；TCP 连接中
-    # 退出最坏约 4.7 秒，见 README 已知限制。
-    def connect_tcp(self, host: str, port: int = 8160) -> str:
-        """连接 TCP Server 模式的读写器，返回连接目标描述。"""
+    def connect_tcp(self, host: str, port: int = 8160, timeout: float = 2.0) -> str:
+        """连接 TCP Server 模式的读写器，返回连接目标描述。
+
+        2026-12-09 修改：SDK 的 TcpClient.open 支持 timeout 关键字（缺省 3 秒），
+        这里显式传 2 秒，缩短「连接尝试中收到 SIGTERM」的最坏退出时间。
+        """
         self.disconnect()
         client = GClient()
         client.printLog = self.trace
         try:
-            opened = client.openTcp((host, int(port)))
+            opened = client.openTcp((host, int(port)), timeout=timeout)
         except Exception as ex:  # 网络异常时 SDK 可能直接抛
             raise RuntimeError(f"TCP 连接失败：{host}:{port}（{ex}）") from ex
         if not opened:

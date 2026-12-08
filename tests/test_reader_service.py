@@ -753,6 +753,169 @@ def test_sigterm() -> None:
             proc.wait(timeout=3.0)
 
 
+def test_sigterm_during_tcp_connect() -> None:
+    """2026-12-09 新增：TCP 连接尝试中收到 SIGTERM 不能挂死，且必须以 0 退出。
+
+    用 TEST-NET-1（192.0.2.1）当黑洞地址，让 SDK 的 connect 挂满超时。
+    只断言「不挂死 + 退出码 0」，不断言精确耗时：不同网络环境可能立刻拒绝连接。
+    """
+    script = os.path.join(ROOT, "src", "reader_service.py")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            script,
+            "--tcp",
+            "192.0.2.1:8160",
+            "--ws-host",
+            "127.0.0.1",
+            "--ws-port",
+            "8773",
+            "--poll-interval",
+            "0.1",
+        ],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready = False
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with socket.create_connection(("127.0.0.1", 8773), timeout=0.2):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        check("TCP 用例：服务已启动（WS 端口可连）", ready, f"returncode={proc.poll()}")
+        started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=8.0)
+            elapsed = time.monotonic() - started
+            check("TCP 连接尝试中 SIGTERM 不挂死", True, f"{elapsed:.2f}s")
+            check("TCP 连接尝试中 SIGTERM 退出码 0", rc == 0, str(rc))
+        except subprocess.TimeoutExpired:
+            check("TCP 连接尝试中 SIGTERM 不挂死", False, "8 秒内未退出")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+
+
+# --------------------------------------------------------------------------- #
+# 11：常驻韧性（2026-12-09 新增）
+# --------------------------------------------------------------------------- #
+def test_resilience() -> None:
+    """主循环保活 + WebSocket 桥线程自愈。"""
+    reset_fake()
+    service, thread = start_service(poll_interval=0.1, ws_port=8772)
+    try:
+        check("韧性用例：服务已连接", wait_until(lambda: service.backend.connected, timeout=2.0))
+
+        # 1) 指令处理抛异常时，主循环必须记日志并继续运行，不能让进程退出
+        calls = {"n": 0}
+        original = service._handle_command
+
+        def exploding(action, data):
+            calls["n"] += 1
+            raise RuntimeError("模拟未预期异常")
+
+        service._handle_command = exploding  # type: ignore[method-assign]
+        service._enqueue("start_read", {})
+        check(
+            "指令抛异常后主循环仍在运行",
+            wait_until(lambda: calls["n"] >= 1, timeout=2.0) and thread.is_alive(),
+            f"calls={calls['n']} alive={thread.is_alive()}",
+        )
+        # 恢复后仍能正常执行指令（用 recording 包一层，确认指令真的被执行了）
+        handled: list[str] = []
+
+        def recording(action, data):
+            handled.append(action)
+            original(action, data)
+
+        service._handle_command = recording  # type: ignore[method-assign]
+        service._enqueue("clear", {})
+        check(
+            "异常之后服务仍能执行指令",
+            wait_until(lambda: "clear" in handled, timeout=2.0),
+            str(handled),
+        )
+        service._handle_command = original  # type: ignore[method-assign]
+
+        # 2) 桥线程意外退出后，轮询周期内必须自愈重启
+        service.bridge.stop(timeout=2.0)
+        check("桥已停止（模拟线程崩溃）", not service.bridge.running)
+        service._next_poll_at = 0.0
+        service._poll()
+        check(
+            "桥线程自愈重启",
+            wait_until(lambda: service.bridge.running, timeout=5.0),
+            str(service.bridge.running),
+        )
+        client = WsClient(service.bridge.url)
+        check("重启后前端能重新连上", client.start())
+        client.stop()
+    finally:
+        stop_service(service, thread)
+        reset_fake()
+
+
+def test_log_file() -> None:
+    """--log-file 落盘 + 子进程 SIGTERM 正常退出（含 daemon 线程修复）。"""
+    log_path = os.path.join(ROOT, "tests", "_service_log_test.log")
+    script = os.path.join(ROOT, "src", "reader_service.py")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            script,
+            "--ws-host",
+            "127.0.0.1",
+            "--ws-port",
+            "8772",
+            "--poll-interval",
+            "0.1",
+            "--log-file",
+            log_path,
+        ],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready = False
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with socket.create_connection(("127.0.0.1", 8772), timeout=0.2):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.1)
+        check("带 --log-file 的服务能启动", ready, f"returncode={proc.poll()}")
+        if ready:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+        content = ""
+        if os.path.exists(log_path):
+            with open(log_path, encoding="utf-8") as fh:
+                content = fh.read()
+        check("日志文件写入了启动记录", "服务已启动" in content, content[:120])
+        check("带 --log-file 时 SIGTERM 退出码 0", proc.returncode == 0, str(proc.returncode))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        for suffix in ("", ".1", ".2", ".3"):
+            path = log_path + suffix
+            if os.path.exists(path):
+                os.remove(path)
+
+
 # --------------------------------------------------------------------------- #
 def main() -> int:
     restore = fake_reader.install()
@@ -766,6 +929,9 @@ def main() -> int:
         test_bounded_memory()
         test_stop_while_reading()
         test_sigterm()
+        test_sigterm_during_tcp_connect()
+        test_resilience()
+        test_log_file()
     finally:
         restore()
 

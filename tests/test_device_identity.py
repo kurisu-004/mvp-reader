@@ -20,10 +20,13 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 import fake_reader  # noqa: E402
 
 from reader_link import (  # noqa: E402
+    SDK_RING_WAIT_MAX,
     VENDOR_USAGE_PAGE,
+    _BoundedCondition,
     device_identity,
     find_device,
     list_interfaces,
+    patch_sdk_runtime,
     pick_data_interface,
     select_data_interface,
 )
@@ -174,6 +177,113 @@ def test_enumeration_and_hotplug() -> None:
     fake_reader.STATE["present"] = True
 
 
+def test_sdk_runtime() -> None:
+    """2026-12-09 新增：SDK 线程 daemon、ringLock 有界等待、TCP 连接超时透传。"""
+    import threading
+    import time
+
+    import reader_backend
+    from reader_backend import ReaderBackend
+
+    patch_sdk_runtime()
+    patch_sdk_runtime()  # 幂等
+
+    # 1) 无超时的 wait() 必须被钳到上限，否则 close() 丢失唤醒会让线程永久阻塞
+    cond = _BoundedCondition()
+    cond.acquire()
+    started = time.monotonic()
+    cond.wait()  # 没有任何线程 notify
+    elapsed = time.monotonic() - started
+    cond.release()
+    check(
+        "ringLock.wait() 无超时也被钳到 SDK_RING_WAIT_MAX",
+        SDK_RING_WAIT_MAX * 0.8 <= elapsed <= SDK_RING_WAIT_MAX * 2,
+        f"{elapsed:.2f}s",
+    )
+
+    # 2) 连接后 SDK 线程必须是 daemon，否则连接未干净关闭时进程退不出去
+    backend = ReaderBackend()
+    dev = select_data_interface(list_interfaces())
+    check("能选出厂商数据接口", dev is not None)
+    if dev is None:
+        return
+    backend.connect_hid(dev)
+    time.sleep(0.2)
+    sdk_threads = [
+        t for t in threading.enumerate() if t.name in ("HidReceived", "RingBuffer")
+    ]
+    check(
+        "连接后存在 SDK 接收/解析线程",
+        len(sdk_threads) >= 2,
+        str([t.name for t in sdk_threads]),
+    )
+    check(
+        "SDK 线程全部是 daemon（不阻塞进程退出）",
+        all(t.daemon for t in sdk_threads),
+        str([(t.name, t.daemon) for t in sdk_threads]),
+    )
+
+    transport = None
+    for value in vars(backend.client).values():
+        if value is not None and hasattr(value, "ringLock"):
+            transport = value
+            break
+    check(
+        "传输层 ringLock 已换成有界等待 Condition",
+        transport is not None and isinstance(transport.ringLock, _BoundedCondition),
+        type(transport.ringLock).__name__ if transport is not None else "no transport",
+    )
+
+    # 3) 断开后线程必须回收，反复热插拔不泄漏
+    backend.disconnect(timeout=0.5)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not [t for t in threading.enumerate() if t.name in ("HidReceived", "RingBuffer")]:
+            break
+        time.sleep(0.05)
+    leftover = [t.name for t in threading.enumerate() if t.name in ("HidReceived", "RingBuffer")]
+    check("断开后 SDK 线程全部退出（无线程泄漏）", not leftover, str(leftover))
+
+    # 4) TCP 连接超时必须透传给 SDK（否则默认 3 秒，拖长 SIGTERM 退出）
+    created: list = []
+
+    class _StubClient:
+        def __init__(self):
+            created.append(self)
+            self.printLog = False
+            self.open_kwargs = None
+            self.addr = None
+
+        def openTcp(self, addr, **kwargs):  # noqa: N802 - 与 SDK 同名
+            self.addr = addr
+            self.open_kwargs = kwargs
+            return False
+
+        def close(self):
+            pass
+
+    original_client = reader_backend.GClient
+    reader_backend.GClient = _StubClient
+    try:
+        probe = ReaderBackend()
+        try:
+            probe.connect_tcp("127.0.0.1", 8160)
+        except RuntimeError:
+            pass
+    finally:
+        reader_backend.GClient = original_client
+
+    check("connect_tcp 至少创建了一个客户端", bool(created))
+    if created:
+        stub = created[-1]
+        check(
+            "connect_tcp 把 timeout 透传给 SDK openTcp",
+            isinstance(stub.open_kwargs, dict) and stub.open_kwargs.get("timeout") == 2.0,
+            str(stub.open_kwargs),
+        )
+        check("connect_tcp 传了正确的地址", stub.addr == ("127.0.0.1", 8160), str(stub.addr))
+
+
 def main() -> int:
     restore = fake_reader.install()
     original_present = fake_reader.STATE.get("present", True)
@@ -181,6 +291,7 @@ def main() -> int:
         test_identity()
         test_selection()
         test_enumeration_and_hotplug()
+        test_sdk_runtime()
     finally:
         fake_reader.STATE["present"] = original_present
         restore()
