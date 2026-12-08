@@ -108,7 +108,13 @@ def main() -> int:
                 window.table.item(0, 1).text(),
             )
             check("次数显示 3", window.table.item(0, 2).text() == "3")
+            check(
+                "TID 列显示实际 TID",
+                window.table.item(0, 5).text() == fake_reader.FAKE_TAG["tid"].upper(),
+                window.table.item(0, 5).text(),
+            )
         check("统计显示 3 次 / 1 张", "3" in window.stats_label.text())
+        check("第一轮 round_id 为 1", window.backend.store.round_id == 1, str(window.backend.store.round_id))
 
         # ---- 5. 停止 ---- #
         window.stop_btn.click()
@@ -122,24 +128,48 @@ def main() -> int:
             ),
         )
         check("停止后开始按钮恢复", window.start_btn.isEnabled())
-        reads_after_stop = window.backend.store.total_reads
 
-        # ---- 6. 再次读取，继续累加同一行 ---- #
+        # ---- 6. 再次读取：开启新一轮，计数从 0 重新累计（轮次语义） ---- #
+        # 2026-12-08 修改：换轮后 total_reads 与表格次数都从本轮重新开始，
+        # 不再断言跨轮累计的 6 次；同时让假读写器不返回 TID 验证空值显示 `-`。
+        fake_reader.STATE["tid_present"] = False
         window.start_btn.click()
         check(
-            "再次读取累计到 6 次",
-            wait_until(app, lambda: window.backend.store.total_reads >= 6),
+            "换轮后进入第 2 轮",
+            wait_until(app, lambda: window.backend.store.round_id == 2),
+            str(window.backend.store.round_id),
+        )
+        check(
+            "换轮后本轮收到 3 次上报（计数归零重计）",
+            wait_until(
+                app,
+                lambda: window.backend.store.round_id == 2
+                and window.backend.store.total_reads >= 3,
+            ),
             str(window.backend.store.total_reads),
         )
         check(
-            "同一 EPC 仍只有 1 行且次数为 6",
+            "换轮后同一 EPC 仍只有 1 行且次数为 3",
             wait_until(
                 app,
-                lambda: window.table.rowCount() == 1 and window.table.item(0, 2).text() == "6",
+                lambda: window.table.rowCount() == 1 and window.table.item(0, 2).text() == "3",
             ),
             f"rows={window.table.rowCount()}",
         )
-        check("停止前累计次数正确", window.backend.store.total_reads >= reads_after_stop + 3)
+        check(
+            "未请求到 TID 时 TID 列显示 -",
+            wait_until(
+                app,
+                lambda: window.table.rowCount() == 1 and window.table.item(0, 5).text() == "-",
+            ),
+            window.table.item(0, 5).text() if window.table.rowCount() == 1 else "",
+        )
+        check(
+            "换轮后统计只算本轮",
+            "3" in window.stats_label.text(),
+            window.stats_label.text(),
+        )
+        fake_reader.STATE["tid_present"] = True
         window.stop_btn.click()
         wait_until(
             app,
@@ -158,6 +188,7 @@ def main() -> int:
         app.processEvents()
         restore()
         fake_reader.STATE["epc_repeat"] = 1
+        fake_reader.STATE["tid_present"] = True
 
     print("=" * 60)
     if FAILED:

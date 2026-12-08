@@ -56,8 +56,11 @@ from epc_ws_server import (
     COMMAND_CLEAR,
     COMMAND_START_READ,
     COMMAND_STOP_READ,
+    COMMAND_WRITE,
     EpcWebSocketBridge,
 )
+# 2026-12-08 新增：写命令只做校验与拒绝提示，本版本不下发任何写操作。
+from write_commands import not_implemented_response, parse_write_command
 
 COLUMNS = ("序号", "EPC", "读取次数", "天线", "RSSI", "TID", "首次读取", "最近读取")
 
@@ -143,7 +146,9 @@ class Bridge(QObject):
     inventory_over = pyqtSignal()
     link_lost = pyqtSignal()
     status = pyqtSignal(str)
-    command = pyqtSignal(str)
+    # 2026-12-08 修改：轮次开始信号（int round_id）与带原始 data 的指令信号。
+    round_started = pyqtSignal(int)
+    command = pyqtSignal(str, object)
 
 
 # --------------------------------------------------------------------------- #
@@ -162,7 +167,9 @@ class MainWindow(QMainWindow):
         self.backend.trace = trace
 
         self._devices: list[dict] = []
-        self._row_by_epc: dict[str, int] = {}
+        # 2026-12-08 修改：行键改用 TagRecord.key（EPC+TID 复合键），避免同 EPC
+        # 不同 TID 的记录互相覆盖。
+        self._row_by_key: dict[str, int] = {}
         self._reading = False
         self._started_at = 0.0
         self._busy = 0
@@ -178,11 +185,14 @@ class MainWindow(QMainWindow):
         self._bridge.inventory_over.connect(self._on_inventory_over)
         self._bridge.status.connect(lambda msg: self._log(msg))
         self._bridge.command.connect(self._handle_ws_command)
+        # 2026-12-08 新增：后端开启新一轮后，在 UI 线程清表并同步轮次给前端。
+        self._bridge.round_started.connect(self._on_round_started)
 
         self.backend.on_tag = lambda record, is_new: self._bridge.tag.emit(record, is_new)
         self.backend.on_inventory_over = lambda _over: self._bridge.inventory_over.emit()
         self.backend.on_status = lambda msg: self._bridge.status.emit(msg)
         self.backend.on_link_lost = lambda: self._bridge.link_lost.emit()
+        self.backend.on_round_start = lambda round_id: self._bridge.round_started.emit(round_id)
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
@@ -240,23 +250,52 @@ class MainWindow(QMainWindow):
             "connected": self.backend.connected,
             "totalReads": self.backend.store.total_reads,
             "unique": self.backend.store.unique_count,
+            # 2026-12-08 新增：前端按轮次清空表格依赖这个字段。
+            "round": self.backend.store.round_id,
         }
 
-    def _on_ws_command(self, action: str, _data: dict) -> None:
+    def _on_ws_command(self, action: str, data: dict) -> None:
         """处理前端下发的指令。
 
         这个回调运行在 WebSocket 的事件循环线程，必须切回 UI 线程再操作界面。
+        2026-12-08 修改：连同原始 data（含 requestId）一起转交 UI 线程。
         """
-        self._bridge.command.emit(action)
+        self._bridge.command.emit(action, data if isinstance(data, dict) else {})
 
-    def _handle_ws_command(self, action: str) -> None:
+    def _handle_ws_command(self, action: str, data: dict | None = None) -> None:
         """在 UI 线程里执行前端下发的指令。"""
+        data = data if isinstance(data, dict) else {}
         if action == COMMAND_START_READ:
             self._ws_start_reading()
         elif action == COMMAND_STOP_READ:
             self._ws_stop_reading()
         elif action == COMMAND_CLEAR:
             self._clear_tags()
+        elif action == COMMAND_WRITE:
+            self._ws_write_rejected(data)
+
+    def _ws_write_rejected(self, data: dict) -> None:
+        """写命令：只做校验并回拒绝提示，绝不下发任何写操作（2026-12-08）。"""
+        request, reason = parse_write_command(data)
+        if request is None:
+            request_id = str(data.get("requestId", "") or "")
+            self._ws_notify(
+                "error",
+                f"写命令校验失败：{reason}（requestId={request_id}）",
+            )
+            return
+        response = dict(not_implemented_response(request))
+        self._log(f"拒绝写命令 requestId={response.get('requestId')}：{response.get('message')}")
+        bridge = self._ws_bridge
+        if bridge is not None:
+            # notice 里带回 code 与 requestId，前端据此可追溯本次拒绝。
+            bridge.publish_event(
+                "notice",
+                level="warn",
+                message=response.get("message", ""),
+                code=response.get("code", ""),
+                requestId=response.get("requestId", ""),
+            )
 
     def _ws_start_reading(self) -> None:
         """前端点「开始读取」。"""
@@ -319,6 +358,7 @@ class MainWindow(QMainWindow):
                 "antenna": r.antenna,
                 "rssi": r.rssi,
                 "tid": r.tid,
+                "round": r.round_id,
                 "count": r.count,
                 "first_seen": r.first_seen,
                 "last_seen": r.last_seen,
@@ -337,6 +377,7 @@ class MainWindow(QMainWindow):
                 "antenna": record.antenna,
                 "rssi": record.rssi,
                 "tid": record.tid,
+                "round": record.round_id,
                 "count": record.count,
                 "first_seen": record.first_seen,
                 "last_seen": record.last_seen,
@@ -353,6 +394,7 @@ class MainWindow(QMainWindow):
             connected=self.backend.connected,
             totalReads=self.backend.store.total_reads,
             unique=self.backend.store.unique_count,
+            round=self.backend.store.round_id,
         )
 
     # ------------------------------------------------------------------ #
@@ -532,7 +574,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 14, 10, 10)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(2000)
+        self.log_view.setMaximumBlockCount(1000)
         self.log_view.setFixedHeight(118)
         layout.addWidget(self.log_view)
         return box
@@ -794,6 +836,22 @@ class MainWindow(QMainWindow):
         if self._reading:
             self.statusBar().showMessage("本轮盘点结束，等待下一轮…", 2000)
 
+    def _on_round_started(self, round_id: int) -> None:
+        """后端开启新一轮后，在 UI 线程重置表格并同步轮次（2026-12-08 新增）。
+
+        后端 `begin_round()` 已经清空 TagStore，这里只清界面状态，不能再次
+        store.clear()；日志与状态栏用「第 N 轮」文案，避免和手动清空混淆。
+        """
+        self.table.setRowCount(0)
+        self._row_by_key.clear()
+        self._update_stats()
+        bridge = self._ws_bridge
+        if bridge is not None:
+            # 广播 clear(reason=round)，前端据此先清空再接收本轮标签。
+            bridge.begin_round(round_id)
+        self._log(f"开始第 {round_id} 轮盘点，标签表格按轮次重置")
+        self.statusBar().showMessage(f"第 {round_id} 轮盘点", 3000)
+
     def _stop_timers(self) -> None:
         self._elapsed_timer.stop()
         self._single_timer.stop()
@@ -809,15 +867,20 @@ class MainWindow(QMainWindow):
     # 标签表格
     # ------------------------------------------------------------------ #
     def _on_tag(self, record: TagRecord, is_new: bool) -> None:
+        # 2026-12-08 新增：换轮后丢弃上一轮的迟到信号，避免污染新轮表格。
+        if record.round_id != self.backend.store.round_id:
+            return
         # 清空列表后可能还有在途信号，按 store 现状过滤
         if self.backend.store.get(record.epc) is None:
             return
 
-        row = self._row_by_epc.get(record.epc)
+        # 2026-12-08 修改：行键用 record.key（EPC+TID），同 EPC 不同 TID 不覆盖。
+        key = record.key or record.epc
+        row = self._row_by_key.get(key)
         if row is None:
             row = self.table.rowCount()
             self.table.insertRow(row)
-            self._row_by_epc[record.epc] = row
+            self._row_by_key[key] = row
             self._fill_row(row, record)
             if self.autoscroll_check.isChecked():
                 self.table.scrollToBottom()
@@ -869,7 +932,7 @@ class MainWindow(QMainWindow):
     def _clear_tags(self) -> None:
         self.backend.store.clear()
         self.table.setRowCount(0)
-        self._row_by_epc.clear()
+        self._row_by_key.clear()
         self._update_stats()
         self._log("已清空标签列表")
         bridge = self._ws_bridge

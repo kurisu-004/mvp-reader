@@ -113,6 +113,8 @@ tbody tr:hover { background: #f8fafc; }
 .empty-row td { text-align: center; color: var(--muted); padding: 22px 0; }
 
 .epc-cell { font-family: var(--mono); font-size: 12.5px; letter-spacing: .2px; }
+/* 2026-12-08 新增：TID 列同样用等宽字体，空值仍显示 - */
+.tid-cell { font-family: var(--mono); font-size: 12px; color: var(--muted); letter-spacing: .2px; }
 .new-flag {
   display: inline-block; margin-left: 6px; padding: 0 6px;
   background: #dcfce7; color: #15803d; border-radius: 4px;

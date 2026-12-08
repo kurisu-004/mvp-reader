@@ -7,7 +7,11 @@
 const qs = new URLSearchParams(location.search);
 const WS_URL = qs.get("ws") || `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:8765`;
 
-const tags = new Map();   // epc -> { epc, count, rssi, antenna, lastSeen, isNew }
+// 2026-12-08 修改：标签改为按 EPC+TID 去重；内存有界，最多保留 500 张。
+const TAG_KEY_SEP = "\x1f";
+const MAX_TAGS = 500;
+
+const tags = new Map();   // key(EPC+TID) -> { epc, tid, round, count, rssi, antenna, lastSeen, isNew }
 const saved = [];         // 已保存的企业资源
 
 let socket = null;
@@ -88,7 +92,7 @@ function handle(msg) {
     case "snapshot":
       (msg.tags || []).forEach((t) => upsert(t, false));
       render();
-      log(`收到存量标签 ${(msg.tags || []).length} 张`, "info");
+      log(`收到存量标签 ${(msg.tags || []).length} 张（第 ${msg.round ?? 0} 轮）`, "info");
       break;
     case "epc":
       upsert(msg, msg.isNew !== false);
@@ -103,15 +107,23 @@ function handle(msg) {
       setReaderConnected(!!msg.connected);
       const total = msg.totalReads ?? 0;
       const unique = msg.unique ?? 0;
-      log(`状态：${msg.reading ? "读取中" : "已停止"}，累计 ${total} 次 / ${unique} 张`, "info");
+      // 2026-12-08 修改：状态日志带轮次；旧消息缺 round 时按 0 兜底。
+      const round = msg.round ?? 0;
+      log(`状态：${msg.reading ? "读取中" : "已停止"}，累计 ${total} 次 / ${unique} 张，第 ${round} 轮`, "info");
       break;
     case "notice":
       log(msg.message || "", msg.level === "error" ? "err" : msg.level === "warn" ? "warn" : "info");
       break;
     case "clear":
+      // 2026-12-08 修改：换轮（reason=round）与手动清空都清空标签，但日志区分。
       tags.clear();
       render();
-      log("桌面端清空了标签列表", "warn");
+      log(
+        msg.reason === "round"
+          ? `桌面端开始第 ${msg.round ?? 0} 轮，标签列表已重置`
+          : "桌面端清空了标签列表",
+        "warn"
+      );
       break;
     case "pong":
       break;
@@ -194,10 +206,22 @@ function renderControls() {
   el("btnReset").disabled = locked;
 }
 
+/* 2026-12-08 新增：TID 非空时用 EPC+TID 复合键，TID 缺失退回仅 EPC。 */
+function tagKey(t) {
+  const epc = t.epc ?? "";
+  const tid = t.tid ?? "";
+  return tid ? epc + TAG_KEY_SEP + tid : epc;
+}
+
 function upsert(t, isNew) {
-  const prev = tags.get(t.epc);
-  tags.set(t.epc, {
-    epc: t.epc,
+  // R8 兼容：旧消息可能没有 tid / round，用空串/0 兜底，不能抛异常。
+  const tid = t.tid ?? "";
+  const key = tagKey({ epc: t.epc, tid });
+  const prev = tags.get(key);
+  tags.set(key, {
+    epc: t.epc ?? "",
+    tid,
+    round: t.round ?? 0,
     count: t.count ?? (prev ? prev.count : 1),
     rssi: t.rssi ?? (prev ? prev.rssi : 0),
     antenna: t.antenna ?? (prev ? prev.antenna : 0),
@@ -205,6 +229,24 @@ function upsert(t, isNew) {
     // 「新」标记保持到本次会话结束：这张卡是本次盘点新见到的
     isNew: isNew || (prev ? prev.isNew : false),
   });
+  evictOldestTags();
+}
+
+/* 2026-12-08 新增：标签表有界，超过 MAX_TAGS 时按 lastSeen 淘汰最旧。 */
+function evictOldestTags() {
+  while (tags.size > MAX_TAGS) {
+    let oldestKey = null;
+    let oldestSeen = Infinity;
+    for (const [key, tag] of tags) {
+      const seen = tag.lastSeen ?? 0;
+      if (seen < oldestSeen) {
+        oldestSeen = seen;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey === null) break;
+    tags.delete(oldestKey);
+  }
 }
 
 function fillEpc(epc) {
@@ -245,27 +287,36 @@ function render() {
   tagCount.textContent = `${list.length} 张`;
 
   // 表格有更新时不能整表重建：重建会让「填入」按钮在点击前失效，
-  // 所以按 EPC 维护行节点，只改动变化的单元格。
+  // 所以按复合键维护行节点，只改动变化的单元格。
+  // 2026-12-08 修改：same EPC + 不同 TID 各占一行，行键不再只用 EPC。
   const seen = new Set();
   const tbody = epcBody;
   tbody.querySelectorAll("tr.empty-row").forEach((row) => row.remove());
+  const existing = new Map();
+  tbody.querySelectorAll("tr[data-key]").forEach((row) => existing.set(row.dataset.key, row));
   list.forEach((t, index) => {
-    seen.add(t.epc);
-    let row = tbody.querySelector(`tr[data-epc="${cssEscape(t.epc)}"]`);
+    const key = tagKey(t);
+    seen.add(key);
+    let row = existing.get(key);
     if (!row) {
       row = document.createElement("tr");
+      row.dataset.key = key;
       row.dataset.epc = t.epc;
       row.innerHTML = `
         <td class="epc-cell"><span class="epc-text"></span><span class="new-flag" hidden>新</span></td>
         <td class="num"></td>
         <td class="num"></td>
         <td class="num"></td>
+        <td class="tid-cell"></td>
         <td class="num"></td>
         <td><button class="btn link" type="button">填入</button></td>`;
+      existing.set(key, row);
       tbody.appendChild(row);
     }
     row.querySelector(".epc-text").textContent = t.epc;
     row.querySelector(".new-flag").hidden = !t.isNew;
+    // TID 为空（旧消息/读取失败）时显示 `-`，不报错。
+    row.querySelector(".tid-cell").textContent = t.tid || "-";
     const cells = row.querySelectorAll("td.num");
     cells[0].textContent = t.count;
     cells[1].textContent = t.rssi;
@@ -277,18 +328,14 @@ function render() {
     }
   });
 
-  // 移除已经不存在的 EPC（桌面端清空列表时走的是 clear 事件，这里兜底）
-  [...tbody.querySelectorAll("tr[data-epc]")].forEach((row) => {
-    if (!seen.has(row.dataset.epc)) row.remove();
+  // 移除已经不存在的标签（桌面端清空列表时走的是 clear 事件，这里兜底）
+  [...tbody.querySelectorAll("tr[data-key]")].forEach((row) => {
+    if (!seen.has(row.dataset.key)) row.remove();
   });
 
-  if (!list.length && !tbody.querySelector("tr[data-epc]")) {
-    tbody.innerHTML = '<tr class="empty-row"><td colspan="6">等待读写器上报…</td></tr>';
+  if (!list.length && !tbody.querySelector("tr[data-key]")) {
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">等待读写器上报…</td></tr>';
   }
-}
-
-function cssEscape(value) {
-  return String(value).replace(/["\\]/g, "\\$&");
 }
 
 epcBody.addEventListener("click", (ev) => {

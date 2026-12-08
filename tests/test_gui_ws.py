@@ -181,6 +181,36 @@ def main() -> int:
             str(window.backend.store.unique_count),
         )
 
+        # ---- 换轮：前端应先收到 clear(reason=round)，再收到本轮 epc ---- #
+        msgs = client.wait_for(
+            lambda m: any(x.get("type") == "clear" and x.get("reason") == "round" for x in m)
+            and any(x.get("type") == "epc" for x in m),
+            timeout=6,
+            pump=app.processEvents,
+        )
+        round_clear_indexes = [
+            i for i, x in enumerate(msgs) if x.get("type") == "clear" and x.get("reason") == "round"
+        ]
+        check(
+            "换轮时前端收到 clear(reason=round)",
+            bool(round_clear_indexes),
+            str([x for x in msgs if x.get("type") == "clear"]),
+        )
+        if round_clear_indexes:
+            clear_index = round_clear_indexes[0]
+            round_id = msgs[clear_index].get("round")
+            check("换轮 clear 带 round", isinstance(round_id, int) and round_id >= 1, str(round_id))
+            check(
+                "本轮 epc 都排在换轮 clear 之后",
+                any(
+                    i > clear_index
+                    and x.get("type") == "epc"
+                    and x.get("round") == round_id
+                    for i, x in enumerate(msgs)
+                ),
+                str([x.get("round") for x in msgs if x.get("type") == "epc"]),
+            )
+
         msgs = client.wait_for(
             lambda m: any(x.get("type") == "epc" for x in m), timeout=6, pump=app.processEvents
         )
@@ -200,20 +230,99 @@ def main() -> int:
             )
             check("带 isNew 标记", "isNew" in ev, str(sorted(ev.keys())))
             check("带读取次数", ev.get("count", 0) >= 1, str(ev.get("count")))
+            check(
+                "EPC 事件带 TID",
+                ev.get("tid") == fake_reader.FAKE_TAG["tid"].upper(),
+                str(ev.get("tid")),
+            )
+            check(
+                "EPC 事件带轮次 round",
+                isinstance(ev.get("round"), int) and ev.get("round") >= 1,
+                str(ev.get("round")),
+            )
+
+        # ---- status 事件带 round 字段，供前端按轮展示 ---- #
+        msgs = client.wait_for(
+            lambda m: any(
+                x.get("type") == "status" and x.get("reading") and "round" in x for x in m
+            ),
+            timeout=5,
+            pump=app.processEvents,
+        )
+        check(
+            "status 带 round 字段",
+            any(
+                x.get("type") == "status"
+                and x.get("reading")
+                and "round" in x
+                and x.get("round") >= 1
+                for x in msgs
+            ),
+            str([x for x in msgs if x.get("type") == "status"][-2:]),
+        )
 
         window.stop_btn.click()
         wait_until(app, lambda: not window._reading and window._busy == 0)
 
-        # ---- 清空列表 → 前端收到 clear ---- #
+        # ---- 清空列表 → 前端收到手动 clear（无 reason） ---- #
         before = len(client.snapshot())
+        clears_before = sum(
+            1 for x in client.snapshot() if x.get("type") == "clear"
+        )
         window.clear_btn.click()
         msgs = client.wait_for(
-            lambda m: any(x.get("type") == "clear" for x in m), timeout=5, pump=app.processEvents
+            lambda m: sum(1 for x in m if x.get("type") == "clear") > clears_before,
+            timeout=5,
+            pump=app.processEvents,
+        )
+        new_clears = [x for x in msgs[before:] if x.get("type") == "clear"]
+        check(
+            "清空后前端收到手动 clear",
+            len(new_clears) >= 1,
+            str([x.get("type") for x in msgs[before:]]),
         )
         check(
-            "清空后前端收到 clear",
-            any(m.get("type") == "clear" for m in msgs),
-            str([m.get("type") for m in msgs[before:]]),
+            "手动 clear 不带轮次 reason",
+            all(x.get("reason") != "round" for x in new_clears),
+            str(new_clears),
+        )
+
+        # ---- 预留写命令：参数合法也一律拒绝，并回显 requestId（2026-12-08） ---- #
+        write_payload = {
+            "type": "command",
+            "action": "write",
+            "requestId": "r-test",
+            "area": 1,
+            "start": 1,
+            "data": "3000" + fake_reader.FAKE_TAG["epc"],
+        }
+        client.send(write_payload)
+        msgs = client.wait_for(
+            lambda m: any(
+                x.get("type") == "notice" and x.get("requestId") == "r-test" for x in m
+            ),
+            timeout=5,
+            pump=app.processEvents,
+        )
+        write_notices = [
+            x
+            for x in msgs
+            if x.get("type") == "notice" and x.get("requestId") == "r-test"
+        ]
+        check(
+            "write 命令被拒绝且 code=not_implemented",
+            bool(write_notices) and write_notices[-1].get("code") == "not_implemented",
+            str(write_notices[-1:]),
+        )
+        check(
+            "拒绝提示回显 requestId",
+            bool(write_notices) and write_notices[-1].get("requestId") == "r-test",
+            str(write_notices[-1:]),
+        )
+        check(
+            "拒绝提示级别为 warn",
+            bool(write_notices) and write_notices[-1].get("level") == "warn",
+            str(write_notices[-1:]),
         )
 
         # ---- 前端下发 start_read：桌面端应真的开始盘点 ---- #
@@ -265,14 +374,20 @@ def main() -> int:
         # ---- 未连接读写器时，远程开始要给出错误提示而不是静默 ---- #
         window.disconnect_btn.click()
         wait_until(app, lambda: not window.backend.connected and window._busy == 0)
+        notices_before = sum(
+            1 for x in client.snapshot() if x.get("type") == "notice"
+        )
         client.send({"type": "command", "action": "start_read"})
         msgs = client.wait_for(
-            lambda m: any(x.get("type") == "notice" for x in m), timeout=5, pump=app.processEvents
+            lambda m: sum(1 for x in m if x.get("type") == "notice") > notices_before,
+            timeout=5,
+            pump=app.processEvents,
         )
+        new_notices = [x for x in msgs if x.get("type") == "notice"][notices_before:]
         check(
             "未连接时远程开始给出错误提示",
-            any(m.get("type") == "notice" and m.get("level") == "error" for m in msgs),
-            str([m for m in msgs if m.get("type") == "notice"][-2:]),
+            any(x.get("level") == "error" for x in new_notices),
+            str(new_notices),
         )
     finally:
         client.stop()
