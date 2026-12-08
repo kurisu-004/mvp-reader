@@ -1,8 +1,12 @@
-# mvp-reader — UHF 读写器 EPC 读取工具
+# mvp-reader — UHF 读写器 EPC/TID 读取工具
 
-基于 **PyQt6** 的桌面工具，通过厂商 `uhfReaderApi` 连接 UHF 读写器：
-按钮控制**开始 / 停止**读取 EPC，主机侧按 EPC **去重**，重复读到的卡累加次数并刷新 RSSI。
-去重后的 EPC 同时通过 **WebSocket** 推给网页前端，用于「新增企业资源」时给物品绑定 EPC。
+基于 **PyQt6** 的桌面工具（另有**无界面常驻服务**），通过厂商 `uhfReaderApi` 连接 UHF 读写器：
+按钮控制**开始 / 停止**读取 EPC 与 TID，主机侧按**轮次**对 EPC+TID 复合去重，
+重复读到的卡累加次数并刷新 RSSI。去重后的数据通过 **WebSocket** 推给网页前端，
+用于「新增企业资源」时给物品绑定 EPC。
+
+2026-12-08 新增：读取 TID、轮次级去重、无界面常驻服务（热插拔自动发现/重连）、
+写命令预留框架（只校验并回 `not_implemented`，**不会向读写器下发写指令**）。
 
 ![界面截图](docs/screenshot.png)
 
@@ -10,11 +14,18 @@
 
 - **两种链路**：USB-HID（自动挑出厂商数据接口）或 TCP（读写器作 Server）
 - **开始 / 停止读取**：连续盘点，点「停止读取」下发停止命令
-- **EPC 去重**：同一张卡只占一行，显示读取次数、首次/最近读取时间、最佳 RSSI
+- **读取 EPC + TID**：盘点命令同时请求 TID（默认 Auto 模式 6 word），表格与推送带 TID
+- **轮次级去重**：一次 `start_read` → `stop_read` 为一轮，每轮从第 1 次开始计数；
+  换轮自动清空并广播 `clear(reason="round")`；同一张卡在下一轮再次出现会重新计为新
+- **复合去重键**：EPC+TID 一起算一张卡；TID 缺失时退回只用 EPC（`tid=""` 照常推送）
+- **无界面常驻服务**：不依赖 PyQt，可跑在无显示器的机器上；HID 热插拔自动发现、
+  TCP 失败自动退避重连；只有收到 `start_read` 才盘点，重插后**不自动恢复盘点**
+- **写命令预留**：前端可下发 `action="write"`，服务端只做参数校验并返回
+  `notice`（`code="not_implemented"`，回显 `requestId`），不构造/发送任何写指令
 - **天线 1~4** 勾选，支持连续盘点 / 单次盘点（每秒重发）两种模式
 - **标签表格**：右键复制 EPC、复制全部 EPC；支持清空列表
-- **运行日志**：连接、设备信息、启停、错误提示
-- **网页推送**：去重后的 EPC 通过 WebSocket 广播给网页前端（`ws://<桌面机>:8765`），
+- **运行日志**：连接、设备信息、启停、错误提示（界面日志最多保留 1000 行）
+- **网页推送**：数据通过 WebSocket 广播给网页前端（`ws://<主机>:8765`），
   前端可远程开始 / 停止盘点
 - 连接与盘点调用都在后台线程，界面不会卡住
 
@@ -44,9 +55,32 @@ scripts/run_gui.sh --tcp 192.168.1.168:8160
 scripts/run_gui.sh --ws-port 8765    # 网页推送端口（默认就是 8765）
 scripts/run_gui.sh --ws-host 0.0.0.0 # 允许局域网内的前端连进来
 scripts/run_gui.sh --no-ws           # 不启动网页推送
+
+uv run python src/reader_service.py            # 无界面常驻服务
+scripts/run_service.sh                          # 等价
+scripts/run_service.sh --tcp 192.168.1.168:8160
+scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
 ```
 
 `uv run` 会自动使用 `.venv`，不需要手动 activate。
+
+### 无界面常驻服务参数
+
+`src/reader_service.py` / `scripts/run_service.sh` 支持以下 7 个参数：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--tcp HOST[:PORT]` | 不填则自动发现 USB-HID | 连接 TCP Server 模式的读写器；缺省端口 **8160** |
+| `--ws-host` | `127.0.0.1` | WebSocket 监听地址（局域网访问用 `0.0.0.0`） |
+| `--ws-port` | `8765` | WebSocket 监听端口（默认 8765） |
+| `--poll-interval` | `2.0` | 连接/热插拔检查周期（秒） |
+| `--ttl` | `600` | 去重表记录保留秒数（默认 600s） |
+| `--tid-words` | `6` | 盘点请求的 TID 长度，单位 word（范围 1..16） |
+| `--log-level` | `info` | 日志级别，可选 debug/info/warning/error/critical；日志写到 **stderr** |
+
+```bash
+uv run python src/reader_service.py --tcp 192.168.1.168:8160 --ws-host 0.0.0.0 --ws-port 8765
+```
 
 无显示器/无硬件的自动化验证：
 
@@ -56,7 +90,24 @@ uv run python tests/test_gui_offscreen.py  # PyQt 界面离屏跑完整流程
 uv run python tests/test_ws_bridge.py      # WebSocket 推送桥（去重合并 / 广播 / clear）
 uv run python tests/test_gui_ws.py         # 桌面端 → WebSocket 端到端联动
 uv run python tests/run_fake_tests.py      # 厂商协议 / 命令行脚本回归
+uv run python tests/test_backend_tid.py    # 后端 TID、轮次、TTL / 上限
+uv run python tests/test_round_store.py    # TagStore 轮次语义与有界淘汰
+uv run python tests/test_ws_round.py       # WS 桥轮次字段、有序、有界队列
+uv run python tests/test_device_identity.py # 设备稳定身份 / 接口选择
+uv run python tests/test_write_commands.py  # 写命令校验与 not_implemented 拒绝
+uv run python tests/test_reader_service.py  # 无界面服务（连接/退避/指令/写拒绝）
+uv run python tests/test_web_static.py      # 网页前端静态检查（TID/轮次/有界）
+uv run python tests/test_docs_static.py     # README 文档静态检查
 ```
+
+**一键全量回归**（13 项，必须串行执行，测试会占用固定端口 8770-8799）：
+
+```bash
+scripts/run_tests.sh
+```
+
+> 不要并发跑测试：各测试文件使用 8770-8799 的固定端口，并发会互相抢端口导致误失败。
+> `scripts/run_tests.sh` 已按顺序串行执行，任一失败立即非 0 退出，全部通过才打印 `ALL PASSED`。
 
 没有读写器硬件也能看完整效果：
 
@@ -72,31 +123,45 @@ scripts/run_demo.sh                        # 模拟标签流 + 网页
    - TCP：链路切到「TCP」，填读写器 IP 与端口（默认 8160），点「连接」。
    - 连接成功后会读一次序列号显示在连接区。
 2. **选择天线与模式**，点「开始读取」。连续盘点会一直上报，直到点「停止读取」。
-3. **去重表**每出现一个新 EPC 就新增一行；同一 EPC 再次上报只累加「读取次数」，
-   并更新天线、RSSI、最近读取时间。
-4. 「清空列表」只清空本次会话的统计，不影响读写器配置。
+3. **去重表按轮次组织**：一次 `start_read` → `stop_read` 算**一轮**；
+   每轮开始自动清空上一轮数据，`count` 每轮从 1 开始重新计数。
+   同一张卡（EPC+TID 相同）在本轮内只占一行，重复上报只累加「读取次数」，
+   并更新天线、RSSI、最近读取时间；同一张卡在下一轮再次出现会重新计为新记录。
+4. 「清空列表」随时手动清空当前轮的数据（广播 `clear`，**不带** `reason`），
+   不影响读写器配置。
+5. **TID 缺失兜底**：读写器没返回 TID（例如某些卡 TID 访问失败）时，退回仅按 EPC 去重；
+   `tid=""` 仍照常推送给前端，不会整张卡丢弃。
 
-> 这里的去重是**主机侧**的：按 EPC 永久去重成一个集合。
+> **去重是轮次级的**：不存在「按 EPC 永久去重」。
+> 轮次由后端 `TagStore.begin_round()` 管理，桥接层收到换轮信号后广播
+> `{"type":"clear","reason":"round","round":N}`，各前端据此清空自己的表格。
 > 如果想减少读写器上报次数，还可以配置读写器的「标签上传参数」（重复过滤时间 / RSSI 阈值），
 > 见下方 `read_epc_trigger.py setup`。
 
+> 内存有界：去重表按 TTL（默认 **600s**）淘汰长时间未再读到的记录，
+> 记录数上限 **4096**；界面日志最多 **1000** 行；网页前端最多保留 **500** 张标签。
+> 服务端 WS 待发送队列上限 **1024**、单客户端队列 **256**。
+
 ## 网页推送（WebSocket）
 
-桌面端是 **WebSocket 服务端**，网页前端是客户端。前端连上后就能拿到**去重后的 EPC**，
-用于「增加企业资源时给物品绑定 EPC 码」：读到新卡 → 前端自动把 EPC 填进表单。
-前端还可以**远程开始 / 停止盘点**。
+桌面端（GUI）或无界面服务是 **WebSocket 服务端**，网页前端是客户端。
+前端连上后就能拿到轮次级去重后的 **EPC/TID 数据**，用于「增加企业资源时给物品绑定 EPC 码」：
+读到新卡 → 前端自动把 EPC 填进表单。前端还可以**远程开始 / 停止盘点**。
 
 ```bash
 # 桌面端启动（默认已开启推送）
 scripts/run_gui.sh --ws-port 8765
+# 无界面服务启动（同样默认监听 8765）
+scripts/run_service.sh --ws-port 8765
 # 局域网内其它机器的前端要连进来时
 scripts/run_gui.sh --ws-host 0.0.0.0
+scripts/run_service.sh --ws-host 0.0.0.0
 ```
 
 - 默认监听 `ws://127.0.0.1:8765`，同一台机器上的浏览器直接连；
-  跨机器时用 `--ws-host 0.0.0.0`，前端连 `ws://<桌面机IP>:8765`。
+  跨机器时用 `--ws-host 0.0.0.0`，前端连 `ws://<主机IP>:8765`。
 - 界面「连接」区下方有一行状态，显示推送地址和当前前端连接数。
-- 重复上报会在桥接层按 EPC 合并（每 250ms 一次），前端不会被刷爆。
+- 重复上报会在桥接层按「轮次 + EPC + TID」合并（每 250ms 一次），前端不会被刷爆。
 
 ### 协议
 
@@ -105,11 +170,11 @@ scripts/run_gui.sh --ws-host 0.0.0.0
 | type | 字段 | 说明 |
 |---|---|---|
 | `hello` | `version` `clients` `server` | 连上后的第一帧，握手用 |
-| `snapshot` | `tags[]` | 连上时补一份当前标签全量（`tags` 元素结构同 `epc`，`isNew=false`） |
-| `epc` | `epc` `pc` `antenna` `rssi` `tid` `count` `isNew` `firstSeen` `lastSeen` | 一张标签的最新状态 |
-| `status` | `reading` `connected` `totalReads` `unique` | 桌面端当前状态（连上时先发一次，之后随变化推送） |
-| `notice` | `level` `message` | 提示或错误（`level` 为 `info` / `warn` / `error`） |
-| `clear` | — | 桌面端清空了标签列表 |
+| `snapshot` | `tags[]` `round` | 连上时补一份当前轮标签全量；`tags` 元素结构同 `epc`（含 `tid`、`round`），`isNew=false`，顶层也带 `round` |
+| `epc` | `epc` `pc` `antenna` `rssi` `tid` `round` `count` `isNew` `firstSeen` `lastSeen` | 一张标签的最新状态；`round` 为所属轮次 |
+| `status` | `reading` `connected` `totalReads` `unique` `round`（服务端另有 `serial` `target`） | 当前状态（连上时先发一次，之后随变化推送） |
+| `notice` | `level` `message`（写命令另有 `code` `requestId`） | 提示或错误（`level` 为 `info` / `warn` / `error`） |
+| `clear` | `reason` `round`（手动清空时两者可缺省） | `reason="round"` = 换轮自动清空；缺失 = 手动 clear |
 | `pong` | `ts` | 对客户端 `ping` 的回应 |
 
 客户端 → 服务端：
@@ -118,12 +183,18 @@ scripts/run_gui.sh --ws-host 0.0.0.0
 |---|---|
 | `{"type":"ping"}` | 服务端回 `pong` |
 | `{"type":"hello"}` | 服务端重发一次 `snapshot` |
-| `{"type":"command","action":"start_read"}` | 开始盘点 |
+| `{"type":"command","action":"start_read"}` | 开始盘点（开启新一轮） |
 | `{"type":"command","action":"stop_read"}` | 停止盘点 |
-| `{"type":"command","action":"clear"}` | 清空标签列表 |
+| `{"type":"command","action":"clear"}` | 清空当前轮标签列表 |
+| `{"type":"command","action":"write","requestId":"...","area":1,"start":1,"data":"..."}` | 预留写命令；服务端/桌面端校验后回 `notice`，`code="not_implemented"`、回显 `requestId`，**不会向读写器下发写指令** |
 
-关于 `isNew`：**按客户端计算**，即「这个前端连接第一次见到这张 EPC」。
+关于 `isNew`：**按客户端、按轮计算**，即「这个前端连接在**当前轮**第一次见到这张卡」。
+换轮（收到 `clear(reason="round")`）会清空该客户端的已见集合，同一张卡在新一轮会重新标 `isNew=true`。
 不能用全局去重集合——那样后连上的前端永远收不到新卡，扫码自动填表就失效了。
+
+关于 `clear`：`{"type":"clear","reason":"round","round":N}` 是换轮自动清空，
+`{"type":"clear"}` 是桌面端/服务端手动清空。前端应优先按 `reason` 区分，
+但两种 clear 都意味着本客户端已见集合要清空。
 
 `epc` 事件示例：
 
@@ -135,12 +206,25 @@ scripts/run_gui.sh --ws-host 0.0.0.0
   "antenna": 1,
   "rssi": 72,
   "tid": "E2806894000000000000000A",
+  "round": 2,
   "count": 3,
   "isNew": true,
   "firstSeen": 1796295644.18,
   "lastSeen": 1796295646.02
 }
 ```
+
+写命令被拒绝时的 `notice` 示例：
+
+```json
+{
+  "type": "notice",
+  "level": "warn",
+  "message": "写命令框架已预留，当前版本不下发写操作",
+  "code": "not_implemented",
+  "requestId": "write-1a2b3c4d"
+}
+ ```
 
 前端最小接入（原生 WebSocket）：
 
@@ -155,6 +239,14 @@ ws.onmessage = (ev) => {
   if (msg.type === "status") {
     // reading=true 时应锁定表单，停止读取后才允许编辑绑定内容
     setReading(msg.reading);
+    setRound(msg.round);
+  }
+  if (msg.type === "clear") {
+    // reason === "round" 表示换轮自动清空；缺失表示手动 clear
+    clearTagTable(msg.reason ?? "manual", msg.round ?? 0);
+  }
+  if (msg.type === "notice" && msg.code === "not_implemented") {
+    console.warn(`写命令未实现：requestId=${msg.requestId}`);
   }
 };
 
@@ -167,12 +259,13 @@ ws.send(JSON.stringify({ type: "command", action: "stop_read" }));
 
 `web/` 是一个**不依赖任何构建工具**的静态页面，模拟「新增企业资源 → 绑定 EPC」的表单：
 
-- 顶栏：**开始读取 / 停止读取**远程控制读写器，状态灯显示当前是否在读取
-- 左栏：实时 EPC 列表（已去重，带次数 / RSSI / 天线 / 最近读取），可点「填入」
+- 顶栏：**开始读取 / 停止读取**远程控制读写器，状态灯显示当前是否在读取，并显示当前轮次
+- 左栏：实时 EPC 列表（已去重，带次数 / RSSI / 天线 / TID / 最近读取），可点「填入」；
+  换轮或手动 clear 时自动清空，最多保留 500 张
 - 右栏：企业资源表单（名称 / 编号 / 位置 / 数量 / 绑定 EPC），新 EPC 到达时自动填入 EPC 框
 - **读取中表单锁定**：盘点时标签持续变动，此时填写绑定内容容易绑错卡，
   所以读取期间名称 / 编号 / 位置 / 数量全部禁用，只保留 EPC 自动填入；停止读取后才解锁
-- 底部：事件日志
+- 底部：事件日志（最多保留 300 行）
 
 #### 怎么打开网页端
 
@@ -207,15 +300,82 @@ scripts/run_web.sh                      # 默认 http://127.0.0.1:8000
 
 | 文件 | 职责 |
 |---|---|
+| `src/reader_service.py` | 无界面常驻服务：HID/TCP 自动连接与退避重连、控制指令队列、WebSocket 广播 |
+| `src/write_commands.py` | 写命令解析/校验与 `not_implemented` 拒绝响应（不导入 SDK、不下发写操作） |
 | `src/epc_ws_server.py` | `EpcWebSocketBridge`：独立线程里的 asyncio WebSocket 服务，跨线程安全地广播标签事件、转发前端指令 |
 | `src/epc_simulator.py` | 无硬件演示：模拟标签流 + 静态文件服务 + 远程启停 |
+| `scripts/run_service.sh` | 启动无界面常驻服务（参数原样转发给 `src/reader_service.py`） |
+| `scripts/run_tests.sh` | 一键串行全量回归（13 个测试文件） |
 | `web/index.html` `app.js` `style.css` | 验证用前端 |
 | `tests/test_ws_bridge.py` | 推送桥单元测试 |
 | `tests/test_gui_ws.py` | 桌面端 → WebSocket 端到端测试（含远程启停） |
+| `tests/test_backend_tid.py` | 后端 TID、轮次、TTL / 上限测试 |
+| `tests/test_round_store.py` | `TagStore` 轮次语义与有界淘汰测试 |
+| `tests/test_ws_round.py` | WS 桥轮次字段、有序推送、有界队列测试 |
+| `tests/test_device_identity.py` | 设备稳定身份与接口选择测试 |
+| `tests/test_write_commands.py` | 写命令校验与 `not_implemented` 拒绝测试 |
+| `tests/test_reader_service.py` | 无界面服务连接/退避/指令/写拒绝测试 |
+| `tests/test_web_static.py` | 网页前端静态检查（TID / 轮次 / 内存有界） |
+| `tests/test_docs_static.py` | README 文档静态检查 |
 
 线程模型：Qt 主线程 / SDK 接收线程调用 `bridge.publish_tag()`（非阻塞入队），
-桥接线程里的 asyncio 循环每 250ms 合并一次同 EPC 的重复上报，再逐个客户端写帧。
-前端下发的指令在事件循环线程收到后，转成 Qt 信号排到主线程执行，避免跨线程操作界面。
+桥接线程里的 asyncio 循环每 250ms 合并一次**同轮次 + EPC + TID** 的重复上报，再逐个客户端写帧。
+前端下发的指令在事件循环线程收到后，GUI 会转成 Qt 信号排到主线程执行，避免跨线程操作界面；
+无界面服务则入有界控制队列，由主循环串行执行。
+
+## 无界面常驻服务
+
+`src/reader_service.py` 是**不依赖 PyQt** 的常驻进程，适合部署在无显示器/无桌面环境的机器上。
+它复用 `ReaderBackend` 与 `EpcWebSocketBridge`，WebSocket 协议与桌面端完全一致
+（`epc` / `snapshot` / `status` / `clear` / `notice` 等，见上一节），前端无需区分连的是 GUI 还是服务。
+
+```bash
+uv run python src/reader_service.py
+scripts/run_service.sh
+scripts/run_service.sh --tcp 192.168.1.168:8160
+scripts/run_service.sh --ws-host 0.0.0.0 --ws-port 8765
+```
+
+### 自动连接策略
+
+- **USB-HID**：按 VID/PID（`0x03EB` / `0x2421`）枚举，周期性（`--poll-interval`，默认 2.0s）
+  查找 `usage_page=0xFF00` 的厂商数据接口；插上自动连接，拔出自动断开。
+- **TCP**：启动即尝试连接；失败或断线后按退避序列重试
+  **1 / 2 / 4 / 8 / 16 / 30 秒**，之后一直按 30 秒重试。
+- 连接成功后读取一次设备信息，`status` 里的 `serial` 带读写器序列号；断开时清空。
+
+### 行为边界（重要）
+
+- **首次启动只连接、不自动盘点**。服务不会自己下发盘点命令，
+  必须由网页前端或任意 WebSocket 客户端下发 `{"type":"command","action":"start_read"}`。
+- **读取中拔出**：链路断开、`reading` 变为 `false`（`status` 会推送）；
+  重新插入后服务会**自动重连**，但**不自动恢复盘点**，必须重新下发 `start_read`。
+  这是刻意的：避免在无人值守时自动开始盘点。
+- 换轮语义与 GUI 相同：每次成功的 `start_read` 开启新一轮，服务端广播
+  `clear(reason="round")` 并清空去重表。
+- 手动 `clear` 只清空当前轮数据，广播的 `clear` 不带 `reason`。
+- 写命令只校验参数并回 `notice`（`code="not_implemented"`，回显 `requestId`），
+  **绝不下发任何写指令**。校验失败回 `notice`（`level="error"`，`code="invalid_write"`）。
+- 所有控制指令（含 WS 回调与链路事件）都进**有界控制队列（256）**，
+  由主循环串行执行，SDK 调用不在 WebSocket 事件循环线程里跑。
+
+### 内存边界
+
+| 位置 | 上限 | 说明 |
+|---|---|---|
+| 去重表 TTL | 600s | 超过 `last_seen + ttl` 的记录被淘汰（`--ttl` 可调） |
+| 去重表记录数 | 4096 | 超出时淘汰最久未读的一条 |
+| WS 待发送队列 | 1024 | 全局 pending 队列，满时丢最旧 |
+| 单个客户端队列 | 256 | 慢客户端不拖垮广播，满时丢最旧 |
+| 控制队列 | 256 | 前端指令异常密集时丢弃新指令，绝不阻塞发送方 |
+| GUI 运行日志 | 1000 行 | `QPlainTextEdit` 最大块数 |
+| 网页前端标签 | 500 张 | 浏览器内存有界，按 `lastSeen` 淘汰最旧 |
+| 网页事件日志 | 300 行 | 浏览器内存有界 |
+
+### 日志
+
+日志输出到 **stderr**，由 `--log-level` 控制（`debug` / `info` / `warning` / `error` / `critical`）。
+重连、拔插、指令执行、写命令拒绝都会记录；`SIGINT` / `SIGTERM` 会先停止盘点、断开连接再退出。
 
 ## 目录结构
 
@@ -226,13 +386,17 @@ scripts/run_web.sh                      # 默认 http://127.0.0.1:8000
 ├── uv.toml                   # uv cache-dir 落到工程内（见“沙箱注意”）
 ├── .python-version           # 3.10.11
 ├── scripts/run_gui.sh        # 启动 PyQt 界面
+├── scripts/run_service.sh    # 启动无界面常驻服务
+├── scripts/run_tests.sh      # 一键串行全量回归
 ├── scripts/run_web.sh        # 只起网页静态服务（页面 → 真实桌面端）
 ├── scripts/run_demo.sh       # 无硬件演示（模拟标签流 + 网页）
 ├── src/
-│   ├── reader_backend.py     # 连接 / 盘点启停 / EPC 去重（不依赖 GUI）
+│   ├── reader_service.py     # 无界面常驻服务（HID/TCP 自动连接 + WS 广播）
+│   ├── reader_backend.py     # 连接 / 盘点启停 / 轮次与 EPC+TID 去重（不依赖 GUI）
 │   ├── reader_gui.py         # PyQt6 界面
-│   ├── reader_link.py        # HID 接口选择 / 客户端打开 / 命令编码
-│   ├── epc_ws_server.py      # WebSocket 推送桥（去重 EPC → 网页前端）
+│   ├── reader_link.py        # HID 接口选择 / 设备稳定身份 / 客户端打开 / 命令编码
+│   ├── write_commands.py     # 写命令校验与 not_implemented 拒绝（不碰 SDK）
+│   ├── epc_ws_server.py      # WebSocket 推送桥（轮次去重 → 网页前端）
 │   ├── epc_simulator.py      # 无硬件演示：模拟标签流 + 静态服务
 │   ├── read_epc_hid.py       # USB-HID 单次读 EPC（命令行）
 │   └── read_epc_trigger.py   # 门禁式被动触发 / 白名单（命令行）
@@ -241,12 +405,20 @@ scripts/run_web.sh                      # 默认 http://127.0.0.1:8000
 │   ├── app.js
 │   └── style.css
 ├── tests/
-│   ├── fake_reader.py        # 假读写器（内存实现 hid.device + 协议应答）
-│   ├── test_gui_backend.py   # 后端与去重测试
-│   ├── test_gui_offscreen.py # 离屏 PyQt 界面全流程测试
-│   ├── test_ws_bridge.py     # WebSocket 推送桥测试
-│   ├── test_gui_ws.py        # 桌面端 → WebSocket 端到端测试
-│   └── run_fake_tests.py     # 命令行脚本回归测试
+│   ├── fake_reader.py            # 假读写器（内存实现 hid.device + 协议应答）
+│   ├── test_gui_backend.py       # 后端与去重测试
+│   ├── test_gui_offscreen.py     # 离屏 PyQt 界面全流程测试
+│   ├── test_ws_bridge.py         # WebSocket 推送桥测试
+│   ├── test_gui_ws.py            # 桌面端 → WebSocket 端到端测试
+│   ├── run_fake_tests.py         # 命令行脚本回归测试
+│   ├── test_backend_tid.py       # 后端 TID / 轮次 / TTL / 上限测试
+│   ├── test_round_store.py       # TagStore 轮次与有界淘汰测试
+│   ├── test_ws_round.py          # WS 桥轮次 / 有序 / 有界队列测试
+│   ├── test_device_identity.py   # 设备稳定身份 / 接口选择测试
+│   ├── test_write_commands.py    # 写命令校验与拒绝测试
+│   ├── test_reader_service.py    # 无界面服务测试
+│   ├── test_web_static.py        # 网页前端静态检查
+│   └── test_docs_static.py       # README 文档静态检查
 ├── python-api/               # 厂商 SDK 文档 + 官方示例
 ├── docs/
 │   ├── RFID读写器数据通信协议.pdf
@@ -289,6 +461,17 @@ USB-HID 走 `GClient.openUsbHid(path)`，但**不能**用 SDK 自带的 `getUsbH
 iface 0  usage_page 0xFF00 usage 0x01  厂商数据接口 ← 协议通道
 iface 1  usage_page 0x0001 usage 0x06  键盘模拟接口（产品名 "Keyboard in FS Mode"）
 ```
+
+### 热插拔与稳定身份（2026-12-08 新增）
+
+- **稳定身份**是 `serial_number + usage_page + interface_number` 三元组。
+  拔插后 HID 的 `path` 会变化（macOS 形如 `b'DevSrvsID:...'`），**不能**作为持久身份；
+  `path` 只用于本次 `openUsbHid(path)`，重连时靠稳定身份重新定位同一个接口。
+- 同一台设备枚举出多个 `0xFF00` 接口时，按 `(serial_number, interface_number)` 字典序
+  确定性选择，避免系统枚举顺序变化导致每次连到不同接口（见 `select_data_interface()`）。
+- **USB-HID 没有断开回调**：靠常驻服务周期轮询接口列表发现拔出/插入
+  （`--poll-interval`，默认 2.0s）。
+- **TCP 有 `callTcpDisconnect` 回调**：SDK 通知断线后，服务断开并按退避序列重连。
 
 ## macOS 权限
 
