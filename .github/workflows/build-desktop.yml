@@ -61,7 +61,7 @@ jobs:
             -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: uhf-reader-windows-x64
           path: dist/uhf-reader-windows-x64.zip
