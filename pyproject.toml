@@ -7,3 +7,8 @@ dependencies = [
     "pyqt6>=6.6",
     "websockets>=12",
 ]
+
+[dependency-groups]
+packaging = [
+    "pyinstaller>=6.11",
+]

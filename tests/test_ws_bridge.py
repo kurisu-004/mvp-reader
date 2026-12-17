@@ -4,6 +4,11 @@
     uv run python tests/test_ws_bridge.py
 
 不需要读写器硬件，也不依赖 GUI。
+
+等待方式（2026-12-09 修正）：不再用「发完消息固定睡一小段时间就认为窗口
+过去了」。等待一律有界轮询（collect_until / wait_for_condition）：等到
+期望条件成立或超时；需要「同一批」的重复上报用 run_in_bridge_loop 放进
+桥自己的事件循环里连续发布，flush 只可能落在整批之后，合并语义才可测。
 """
 
 from __future__ import annotations
@@ -22,11 +27,20 @@ from epc_ws_server import EpcWebSocketBridge  # noqa: E402
 
 FAILED: list[str] = []
 
+# 单个条件的等待上限：机器高负载时 flush 定时器可能迟到几百毫秒，留足余量。
+WAIT_TIMEOUT = 10.0
+# 条件满足后再收一小段「静默期」，确认之后没有多余消息（合并类断言要用）。
+QUIET_PERIOD = 0.8
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" -> {detail}" if detail else ""))
     if not ok:
         FAILED.append(name)
+
+
+def epc_events(messages: list[dict]) -> list[dict]:
+    return [m for m in messages if m.get("type") == "epc"]
 
 
 async def collect(ws, seconds: float = 1.5) -> list[dict]:
@@ -45,6 +59,69 @@ async def collect(ws, seconds: float = 1.5) -> list[dict]:
         except ValueError:
             continue
     return out
+
+
+async def collect_until(
+    ws,
+    predicate,
+    timeout: float = WAIT_TIMEOUT,
+    settle: float = QUIET_PERIOD,
+) -> tuple[list[dict], bool]:
+    """有界轮询：一直收消息，直到 predicate(累计消息) 成立。
+
+    返回 (累计消息, 条件是否成立)。条件成立后还会再收 settle 秒的静默期，
+    用来确认之后没有多余消息（合并类断言需要）；超时返回 (已收消息, False)。
+    """
+    deadline = time.monotonic() + timeout
+    messages: list[dict] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return messages, False
+        messages.extend(await collect(ws, min(0.2, remaining)))
+        if predicate(messages):
+            if settle > 0:
+                settle_deadline = time.monotonic() + settle
+                while time.monotonic() < settle_deadline:
+                    messages.extend(await collect(ws, settle_deadline - time.monotonic()))
+            return messages, True
+
+
+async def wait_for_condition(predicate, timeout: float = WAIT_TIMEOUT) -> bool:
+    """有界轮询一个本地条件（例如命令是否已到达 handler）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.02)
+    return bool(predicate())
+
+
+async def run_in_bridge_loop(bridge, actions) -> None:
+    """把若干动作放进桥自己的事件循环里连续执行（中途不让出控制权）。
+
+    桥跑在独立线程的独立事件循环里，flush 定时器可能正好落在两次 publish
+    之间，于是「同一轮同一 key 的重复上报」被拆成两批，合并结果不确定。
+    放进桥的事件循环里连续执行，flush 只可能发生在整批之后。
+    """
+    loop = getattr(bridge, "_loop", None)
+    if loop is None:
+        raise RuntimeError("桥尚未启动，无法在桥的事件循环里执行动作")
+    main_loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def _run() -> None:
+        try:
+            for action in actions:
+                action()
+        finally:
+            main_loop.call_soon_threadsafe(done.set)
+
+    loop.call_soon_threadsafe(_run)
+    try:
+        await asyncio.wait_for(done.wait(), timeout=WAIT_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"桥的事件循环在 {WAIT_TIMEOUT}s 内没有执行完动作") from None
 
 
 def tag(epc: str, count: int = 1, rssi: int = 70) -> dict:
@@ -70,7 +147,11 @@ async def scenario() -> None:
     try:
         # ---- 1. 客户端连上，收到 hello + snapshot + status ---- #
         async with connect(bridge.url) as ws:
-            first = await collect(ws, 1.0)
+            first, _ = await collect_until(
+                ws,
+                lambda ms: {"hello", "snapshot", "status"} <= {m.get("type") for m in ms},
+                settle=0.0,
+            )
             kinds = [m.get("type") for m in first]
             check("收到 hello", "hello" in kinds, str(kinds))
             check("收到 snapshot", "snapshot" in kinds, str(kinds))
@@ -81,9 +162,13 @@ async def scenario() -> None:
 
             # ---- 2. 推送一个 EPC ---- #
             bridge.publish_tag(tag("E20034120123456789000001"))
-            msgs = await collect(ws, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("收到 EPC 事件", len(epcs) == 1, str(len(epcs)))
+            msgs, ok = await collect_until(ws, lambda ms: bool(epc_events(ms)))
+            epcs = epc_events(msgs)
+            check(
+                "收到 EPC 事件",
+                ok and len(epcs) == 1,
+                f"等待{'成功' if ok else '超时'}，收到 {len(epcs)} 条",
+            )
             if epcs:
                 ev = epcs[0]
                 check("EPC 值正确", ev["epc"] == "E20034120123456789000001", ev["epc"])
@@ -111,27 +196,53 @@ async def scenario() -> None:
             )
 
             # ---- 3. 同一 EPC 重复上报：合并成一条、计数取最新 ---- #
-            for i in range(2, 6):
-                bridge.publish_tag(tag("E20034120123456789000001", count=i, rssi=60 + i))
-            msgs = await collect(ws, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("重复上报被合并成 1 条", len(epcs) == 1, str(len(epcs)))
+            # 4 次重复上报必须落在同一个 flush 窗口里，否则「合并成一条」无从谈起
+            await run_in_bridge_loop(
+                bridge,
+                [
+                    lambda i=i: bridge.publish_tag(
+                        tag("E20034120123456789000001", count=i, rssi=60 + i)
+                    )
+                    for i in range(2, 6)
+                ],
+            )
+            msgs, ok = await collect_until(
+                ws,
+                lambda ms: any(e.get("count") == 5 for e in epc_events(ms)),
+            )
+            epcs = epc_events(msgs)
+            check(
+                "重复上报被合并成 1 条",
+                ok and len(epcs) == 1,
+                f"等待{'成功' if ok else '超时'}，收到 {len(epcs)} 条",
+            )
             if epcs:
                 check("计数取最新值 5", epcs[0].get("count") == 5, str(epcs[0].get("count")))
                 check("重复上报不再是 isNew", epcs[0].get("isNew") is False, str(epcs[0].get("isNew")))
 
             # ---- 4. 另一个 EPC 应该是 isNew ---- #
             bridge.publish_tag(tag("E20034120123456789000002", count=1))
-            msgs = await collect(ws, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("新 EPC 收到", len(epcs) == 1, str(len(epcs)))
+            msgs, ok = await collect_until(
+                ws,
+                lambda ms: any(e.get("epc") == "E20034120123456789000002" for e in epc_events(ms)),
+            )
+            epcs = epc_events(msgs)
+            check(
+                "新 EPC 收到",
+                ok and len(epcs) == 1,
+                f"等待{'成功' if ok else '超时'}，收到 {len(epcs)} 条",
+            )
             if epcs:
                 check("第二个 EPC 是新的", epcs[0].get("isNew") is True, str(epcs[0].get("isNew")))
 
             # ---- 5. status / clear 事件 ---- #
             bridge.publish_event("status", reading=True, totalReads=7, unique=2)
             bridge.publish_event("clear")
-            msgs = await collect(ws, 1.2)
+            msgs, ok = await collect_until(
+                ws,
+                lambda ms: any(m.get("type") == "status" for m in ms)
+                and any(m.get("type") == "clear" for m in ms),
+            )
             kinds = [m.get("type") for m in msgs]
             check("收到 status", "status" in kinds, str(kinds))
             check("收到 clear", "clear" in kinds, str(kinds))
@@ -140,19 +251,42 @@ async def scenario() -> None:
 
             # ---- 6. ping/pong ---- #
             await ws.send(json.dumps({"type": "ping"}))
-            msgs = await collect(ws, 1.0)
-            check("收到 pong", any(m.get("type") == "pong" for m in msgs), str([m.get("type") for m in msgs]))
+            msgs, ok = await collect_until(ws, lambda ms: any(m.get("type") == "pong" for m in ms))
+            check(
+                "收到 pong",
+                ok and any(m.get("type") == "pong" for m in msgs),
+                str([m.get("type") for m in msgs]),
+            )
 
             # ---- 7. 第二个客户端也能收到（广播） ---- #
             async with connect(bridge.url) as ws2:
-                await collect(ws2, 0.6)  # 先吃掉 hello/snapshot
+                # 先等第二个客户端的 hello/snapshot
+                await collect_until(
+                    ws2,
+                    lambda ms: {"hello", "snapshot"} <= {m.get("type") for m in ms},
+                    settle=0.0,
+                )
                 bridge.publish_tag(tag("E20034120123456789000003"))
-                m1 = await collect(ws, 1.2)
-                m2 = await collect(ws2, 1.2)
-                e1 = [m for m in m1 if m.get("type") == "epc"]
-                e2 = [m for m in m2 if m.get("type") == "epc"]
-                check("客户端1 收到广播", len(e1) == 1, str(len(e1)))
-                check("客户端2 收到广播", len(e2) == 1, str(len(e2)))
+                m1, ok1 = await collect_until(
+                    ws,
+                    lambda ms: any(e.get("epc") == "E20034120123456789000003" for e in epc_events(ms)),
+                )
+                m2, ok2 = await collect_until(
+                    ws2,
+                    lambda ms: any(e.get("epc") == "E20034120123456789000003" for e in epc_events(ms)),
+                )
+                e1 = epc_events(m1)
+                e2 = epc_events(m2)
+                check(
+                    "客户端1 收到广播",
+                    ok1 and len(e1) == 1,
+                    f"等待{'成功' if ok1 else '超时'}，收到 {len(e1)} 条",
+                )
+                check(
+                    "客户端2 收到广播",
+                    ok2 and len(e2) == 1,
+                    f"等待{'成功' if ok2 else '超时'}，收到 {len(e2)} 条",
+                )
 
             # 客户端断开后，服务端移除连接是异步的，等它稳定再断言
             deadline = time.monotonic() + 3.0
@@ -164,11 +298,23 @@ async def scenario() -> None:
         # isNew 必须按客户端算：全局去重集合会让后连上的前端永远收不到「新卡」，
         # 前端的扫码自动填表就失效了。
         async with connect(bridge.url) as late:
-            await collect(late, 0.6)  # 吃掉 hello/snapshot
+            # 等 hello/snapshot
+            await collect_until(
+                late,
+                lambda ms: {"hello", "snapshot"} <= {m.get("type") for m in ms},
+                settle=0.0,
+            )
             bridge.publish_tag(tag("E20034120123456789000005"))
-            msgs = await collect(late, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("后连上的客户端收到 EPC", len(epcs) == 1, str(len(epcs)))
+            msgs, ok = await collect_until(
+                late,
+                lambda ms: any(e.get("epc") == "E20034120123456789000005" for e in epc_events(ms)),
+            )
+            epcs = epc_events(msgs)
+            check(
+                "后连上的客户端收到 EPC",
+                ok and len(epcs) == 1,
+                f"等待{'成功' if ok else '超时'}，收到 {len(epcs)} 条",
+            )
             if epcs:
                 check(
                     "后连上的客户端也收到 isNew=true",
@@ -178,18 +324,37 @@ async def scenario() -> None:
 
         # ---- 9. clear 之后同一张卡重新出现又算新卡 ---- #
         async with connect(bridge.url) as ws3:
-            await collect(ws3, 0.6)
+            await collect_until(
+                ws3,
+                lambda ms: {"hello", "snapshot"} <= {m.get("type") for m in ms},
+                settle=0.0,
+            )
             bridge.publish_tag(tag("E20034120123456789000006"))
-            msgs = await collect(ws3, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("clear 前新卡 isNew=true", bool(epcs) and epcs[0].get("isNew") is True, str(epcs))
+            msgs, ok = await collect_until(
+                ws3,
+                lambda ms: any(e.get("epc") == "E20034120123456789000006" for e in epc_events(ms)),
+            )
+            epcs = epc_events(msgs)
+            check(
+                "clear 前新卡 isNew=true",
+                ok and bool(epcs) and epcs[0].get("isNew") is True,
+                f"等待{'成功' if ok else '超时'}，{str(epcs)}",
+            )
 
             bridge.publish_event("clear")
-            await collect(ws3, 1.0)
+            # 等 clear 真的送到客户端，再让同一张卡重新出现
+            await collect_until(ws3, lambda ms: any(m.get("type") == "clear" for m in ms))
             bridge.publish_tag(tag("E20034120123456789000006"))
-            msgs = await collect(ws3, 1.2)
-            epcs = [m for m in msgs if m.get("type") == "epc"]
-            check("clear 后重新出现也算新卡", bool(epcs) and epcs[0].get("isNew") is True, str(epcs))
+            msgs, ok = await collect_until(
+                ws3,
+                lambda ms: any(e.get("epc") == "E20034120123456789000006" for e in epc_events(ms)),
+            )
+            epcs = epc_events(msgs)
+            check(
+                "clear 后重新出现也算新卡",
+                ok and bool(epcs) and epcs[0].get("isNew") is True,
+                f"等待{'成功' if ok else '超时'}，{str(epcs)}",
+            )
 
         # ---- 10. snapshot 回调带存量标签 ---- #
         bridge2 = EpcWebSocketBridge(
@@ -201,9 +366,17 @@ async def scenario() -> None:
         bridge2.start()
         try:
             async with connect(bridge2.url) as ws:
-                msgs = await collect(ws, 1.0)
+                msgs, ok = await collect_until(
+                    ws,
+                    lambda ms: any(m.get("type") == "snapshot" for m in ms),
+                    settle=0.0,
+                )
                 snap = next((m for m in msgs if m.get("type") == "snapshot"), None)
-                check("snapshot 拿到存量标签", snap is not None and len(snap.get("tags", [])) == 1, str(snap))
+                check(
+                    "snapshot 拿到存量标签",
+                    ok and snap is not None and len(snap.get("tags", [])) == 1,
+                    str(snap),
+                )
                 if snap and snap.get("tags"):
                     check("存量标签 EPC 正确", snap["tags"][0]["epc"] == "E20034120123456789000009", "")
                     check("存量标签 isNew=False", snap["tags"][0]["isNew"] is False, str(snap["tags"][0]["isNew"]))
@@ -233,35 +406,41 @@ async def scenario() -> None:
         bridge3.start()
         try:
             async with connect(bridge3.url) as ws:
-                msgs = await collect(ws, 1.0)
+                msgs, ok = await collect_until(
+                    ws,
+                    lambda ms: any(m.get("type") == "status" for m in ms),
+                )
                 check(
                     "连上就收到 status",
-                    any(m.get("type") == "status" for m in msgs),
-                    str([m.get("type") for m in msgs]),
+                    ok and any(m.get("type") == "status" for m in msgs),
+                    f"等待{'成功' if ok else '超时'}，收到 {str([m.get('type') for m in msgs])}",
                 )
                 st = next((m for m in msgs if m.get("type") == "status"), {})
                 check("status 带 reading 字段", "reading" in st, str(st))
 
                 await ws.send(json.dumps({"type": "command", "action": "start_read"}))
-                await asyncio.sleep(0.4)
+                await wait_for_condition(lambda: bool(received))
                 check("start_read 指令被转交", received == ["start_read"], str(received))
 
                 received.clear()
                 await ws.send(json.dumps({"type": "command", "action": "stop_read"}))
-                await asyncio.sleep(0.4)
+                await wait_for_condition(lambda: bool(received))
                 check("stop_read 指令被转交", received == ["stop_read"], str(received))
 
                 received.clear()
                 await ws.send(json.dumps({"type": "command", "action": "clear"}))
-                await asyncio.sleep(0.4)
+                await wait_for_condition(lambda: bool(received))
                 check("clear 指令被转交", received == ["clear"], str(received))
 
                 received.clear()
                 await ws.send(json.dumps({"type": "command", "action": "不存在的指令"}))
-                msgs = await collect(ws, 1.0)
+                msgs, ok = await collect_until(
+                    ws,
+                    lambda ms: any(m.get("type") == "notice" for m in ms),
+                )
                 check(
                     "未知指令被拒绝",
-                    not received and any(m.get("type") == "notice" for m in msgs),
+                    ok and not received and any(m.get("type") == "notice" for m in msgs),
                     f"received={received} msgs={[m.get('type') for m in msgs]}",
                 )
         finally:
@@ -272,11 +451,22 @@ async def scenario() -> None:
         bridge4.start()
         try:
             async with connect(bridge4.url) as ws:
-                await collect(ws, 0.6)
+                await collect_until(
+                    ws,
+                    lambda ms: {"hello", "snapshot"} <= {m.get("type") for m in ms},
+                    settle=0.0,
+                )
                 await ws.send(json.dumps({"type": "command", "action": "start_read"}))
-                msgs = await collect(ws, 1.0)
+                msgs, ok = await collect_until(
+                    ws,
+                    lambda ms: any(m.get("type") == "notice" for m in ms),
+                )
                 notices = [m for m in msgs if m.get("type") == "notice"]
-                check("不支持远程控制时有提示", bool(notices), str([m.get("type") for m in msgs]))
+                check(
+                    "不支持远程控制时有提示",
+                    ok and bool(notices),
+                    f"等待{'成功' if ok else '超时'}，{str([m.get('type') for m in msgs])}",
+                )
                 if notices:
                     check("提示是错误级别", notices[0].get("level") == "error", str(notices[0]))
         finally:
@@ -299,12 +489,20 @@ async def scenario() -> None:
             except Exception as ex:  # noqa: BLE001 - 溢出策略必须保证不抛
                 published_without_error = False
                 print(f"publish_tag 抛异常：{ex}")
-            await asyncio.sleep(0.3)  # 等 call_soon_threadsafe 的回调全部执行
+            # 等 call_soon_threadsafe 的回调全部执行：取待发队列的峰值，
+            # 而不是某一瞬间的瞬时值（瞬时值可能刚好被 flush 排空）。
+            peak = 0
+            deadline = time.monotonic() + WAIT_TIMEOUT
+            while time.monotonic() < deadline:
+                peak = max(peak, bridge5.pending_qsize)
+                if peak >= bridge5.pending_maxsize:
+                    break
+                await asyncio.sleep(0.02)
             check("连发 5000 条 publish_tag 不抛异常", published_without_error)
             check(
                 "pending 队列有界且溢出后仍有数据",
-                0 < bridge5.pending_qsize <= bridge5.pending_maxsize,
-                f"qsize={bridge5.pending_qsize} max={bridge5.pending_maxsize}",
+                0 < peak <= bridge5.pending_maxsize,
+                f"峰值 qsize={peak} max={bridge5.pending_maxsize}",
             )
         finally:
             bridge5.stop()

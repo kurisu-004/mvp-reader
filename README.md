@@ -580,6 +580,38 @@ uv python install 3.10.11
 
 真机 HID 验证必须由已在「输入监控」里授权的终端运行。
 
+## 打包（macOS / Windows 可执行文件）
+
+用 PyInstaller 打 onedir 产物。**不能交叉编译**：macOS 的 `.app` 必须在 mac 上打，
+Windows 的 `.exe` 必须在 Windows 上打。
+
+```bash
+uv sync --group packaging     # 装 PyInstaller（独立依赖组，不影响开发环境）
+scripts/build_dist.sh         # 打包当前平台，产物落在 dist/（已 gitignore）
+```
+
+| 平台 | 图形界面 | 常驻服务 |
+|---|---|---|
+| macOS | `dist/UHF EPC Reader.app` | `dist/uhf-reader-service/uhf-reader-service` |
+| Windows | `dist/uhf-reader/uhf-reader.exe` | `dist/uhf-reader-service/uhf-reader-service.exe` |
+
+本机实测体积：`UHF EPC Reader.app` 约 67MB，常驻服务约 18MB。
+
+Windows x64 产物由 `.github/workflows/build-desktop.yml` 在 `windows-latest` 上自动构建：
+`main` 分支 push（含 PR 合并进 main）或 `workflow_dispatch` 手动触发，
+产物打包为 `uhf-reader-windows-x64.zip` 并上传为 Actions artifact。
+
+打包配置在 `packaging/reader_gui.spec` 与 `packaging/reader_service.spec`。
+
+注意事项：
+
+- **Python 必须锁 3.10**：`hidapi==0.13.1` 的预编译轮子只到 cp311，3.12+ 会退化成源码编译。
+- **macOS 输入监控**：打包后授权对象是 `.app` 本身（不是终端），否则 HID 连接报 `open failed`。
+- **签名**：本机自用 PyInstaller 的 ad-hoc 签名即可；分发到别的 Mac 需要 Developer ID + 公证，
+  未签名 Windows exe 会有 SmartScreen 提示。
+- **架构**：arm64 与 x86_64 是两个独立产物，取决于构建机（`macos-latest` 是 arm64）。
+- 演示用的 `src/epc_simulator.py` 依赖 `web/` 静态目录，未纳入打包。
+
 ## 参考资料
 
 - `python-api/RFID读写器开发指南-Python.pdf`
