@@ -40,10 +40,6 @@ jobs:
 
       - name: Smoke test (service --help)
         shell: pwsh
-        env:
-          # Windows runner 控制台默认 cp1252，--help 里的中文会触发 UnicodeEncodeError
-          PYTHONUTF8: "1"
-          PYTHONIOENCODING: "utf-8"
         run: ./dist/uhf-reader-service/uhf-reader-service.exe --help
 
       - name: Check build outputs

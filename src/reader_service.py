@@ -751,7 +751,26 @@ def _install_thread_excepthook() -> None:
     threading.excepthook = _hook
 
 
+def _ensure_utf8_stdio() -> None:
+    """把 stdout/stderr 配成 UTF-8 容错输出。
+
+    Windows 英文 locale 的控制台/管道默认是 cp1252，--help 与日志里的中文会
+    直接抛 UnicodeEncodeError；PyInstaller 冻结后的 Python 又忽略 PYTHONUTF8 /
+    PYTHONIOENCODING，所以入口处显式 reconfigure。
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     if args.log_file:
