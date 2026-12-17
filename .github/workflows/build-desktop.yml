@@ -20,10 +20,10 @@ jobs:
       github.event.pull_request.merged == true
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install uv + Python 3.10.11
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           # 必须锁 3.10：hidapi 0.13.1 的预编译轮子只到 cp311，
           # 更高版本会退化成源码编译，Windows runner 上直接失败。
